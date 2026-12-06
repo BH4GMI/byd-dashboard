@@ -1,18 +1,23 @@
 package com.byd.dashcast;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
+import android.icu.text.AlphabeticIndex;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -24,19 +29,28 @@ import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import com.byd.dashcast.adb.AdbBootstrap;
+import com.byd.dashcast.privileged.PrivilegedProtocol;
 import com.byd.dashcast.adb.AdbClient;
+import com.byd.dashcast.adb.AdbKeyStore;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -99,6 +113,10 @@ public final class CastActivity extends Activity {
     private static final long TARGET_DEADLINE_MS = 20000;
     /** 「既不是首页也不是目标页」时的复检间隔。抓帧要拆建一次镜像，不宜太密。 */
     private static final long PAGE_POLL_MS = 500;
+    /** 无障碍控件树轮询间隔（Binder 调用无需抓帧，可更快感知冷启动就绪与页切换）。 */
+    private static final long WIDGET_POLL_MS = 200;
+    /** 控件点击后等待目标控件出现的上限（每 200ms 检查一次，到了即返回）。 */
+    private static final long WIDGET_TAP_SETTLE_MAX_MS = 1000;
     /** 补点落点与判页都按仪表屏原始分辨率。 */
     private static final int CLUSTER_WIDTH = 1920;
     private static final int CLUSTER_HEIGHT = 720;
@@ -110,6 +128,9 @@ public final class CastActivity extends Activity {
     private static final int TAB_ACTIVE_COLOR = 0xFF6FB3FF;
     private static final int TAB_IDLE_COLOR = 0xFFCCCCCC;
 
+    /** 仪表盘画面接通后若内容完全静止，超时自动撤掉蓝色提示遮罩，避免一直遮挡。 */
+    private static final long STATIC_UNMASK_DELAY_MS = 650;
+
     private TextureView preview;
     /** 降级预览（screencap 抓帧）。与 {@link #preview} **互斥显示**，绝不叠加。 */
     private ImageView previewFallback;
@@ -118,11 +139,14 @@ public final class CastActivity extends Activity {
     private View appPanel;
     private ListView appList;
     private TextView emptyHint;
+    private LinearLayout alphaBar;
     private Button tabFavorite;
     private Button tabAll;
+    private Button btnSystemApps;
     private TextView status;
     private Switch switchAuto;
     private Button btnQuick;
+    private Button btnRelease;
 
     private AutoCast autoCast;
     /** 当前登录的 DiLink 账号；null 表示还没读到或读不到。 */
@@ -135,7 +159,9 @@ public final class CastActivity extends Activity {
     private boolean autoMode;
     private boolean autoStarted;
     /** 复用同一个「一键」脚本；它跑失败时，"本次开机仅一次"的标记要回滚，用户才能再试。 */
-    private boolean quickCastOk;
+    private volatile boolean quickCastOk;
+    private final java.util.concurrent.atomic.AtomicLong castSeq =
+            new java.util.concurrent.atomic.AtomicLong();
     /** 程序化 setChecked 期间置位，避免被当成用户操作再触发一次绑定。 */
     private boolean suppressAutoToggle;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -163,6 +189,7 @@ public final class CastActivity extends Activity {
     private boolean agentBringUpStarted;
     /** 代理补齐还没出结果——状态行据此区分「正在拉起」与「拉起失败」。 */
     private boolean agentBringUpRunning;
+    private boolean appsLoading;
 
     /** 代理下发的全量清单。 */
     private final List<AppRepo.Entry> allApps = new ArrayList<AppRepo.Entry>();
@@ -174,6 +201,8 @@ public final class CastActivity extends Activity {
     private Set<String> favoritePackages = Collections.emptySet();
 
     private boolean favoritesOnly;
+    private boolean showSystemApps;
+    private AlphabeticIndex.ImmutableIndex<Void> pinyinAlphaIndex;
     private boolean panelOpen;
     /**
      * 预览**画面已经真的在上屏**。触控板据此决定透明（看得见画面）还是盖上提示底色。
@@ -205,7 +234,7 @@ public final class CastActivity extends Activity {
      * 正在被看门的包名；null 表示不看门。看门的作用是：应用自己发起的启动不带 display，
      * 会让整条 root task 被系统挪回主屏（实测在 B 站里点视频卡就会发生），代理负责搬回。
      */
-    private String watchedPackage;
+    private volatile String watchedPackage;
     /** 代理回执的最新看门状态（含搬回次数），由心跳带回。 */
     private InjectClient.WatchState watchState;
 
@@ -224,19 +253,37 @@ public final class CastActivity extends Activity {
      */
     private final java.util.concurrent.ExecutorService touchExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final Runnable staticUnmaskRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (previewMode == PreviewMode.PASSTHROUGH && previewBound && !previewing) {
+                applyPreviewVisuals(true);
+                refreshStatus();
+            }
+        }
+    };
+
+    private String lastGuardPkg;
+
+    /**
+     * 心跳仅负责：1) 检查特权直通预览进程是否存活；2) 同步后台 CastGuardService 守位状态到界面。
+     * 不再额外运行 InjectClient.watch/ping，避免与 CastGuardService 形成双份 2s 轮询争锁。
+     */
     private final Runnable heartbeat = new Runnable() {
         @Override
         public void run() {
-            // ping() 现在兼任看门巡检：发现目标被应用自己拽回主屏就搬回来。
-            InjectClient.WatchState state = injector.ping();
-            // 预览通道也要巡检：它死了画面会静止在最后一帧，不巡检就是一个哑掉的黑屏。
             checkPreviewAlive();
-            // 只在"搬回次数"变化时刷状态栏，避免心跳每 2 秒把用户刚看到的提示冲掉。
-            if (state != null && (watchState == null || state.moves != watchState.moves)) {
-                watchState = state;
+            final String activePkg = CastGuardService.activePackage();
+            if (activePkg != null || watchedPackage != null) {
+                restoreMainFocusBestEffort();
+            }
+            if ((activePkg == null && lastGuardPkg != null)
+                    || (activePkg != null && !activePkg.equals(lastGuardPkg))) {
+                lastGuardPkg = activePkg;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        updateReleaseButton();
                         refreshStatus();
                     }
                 });
@@ -304,12 +351,14 @@ public final class CastActivity extends Activity {
                 final float y = event.getY();
                 final long dt = downTime;
                 final long et = event.getEventTime();
-                touchExecutor.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        forwardTouch(a, x, y, dt, et);
-                    }
-                });
+                if (!touchExecutor.isShutdown()) {
+                    touchExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            forwardTouch(a, x, y, dt, et);
+                        }
+                    });
+                }
                 return true;
             }
         });
@@ -338,6 +387,13 @@ public final class CastActivity extends Activity {
                 setFavoritesOnly(false);
             }
         });
+        btnSystemApps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                showSystemApps = !showSystemApps;
+                rebuildList();
+            }
+        });
 
         button(R.id.btnApps, new View.OnClickListener() {
             @Override
@@ -351,10 +407,10 @@ public final class CastActivity extends Activity {
                 sendKey(KeyEvent.KEYCODE_BACK);
             }
         });
-        button(R.id.btnHome, new View.OnClickListener() {
+        button(R.id.btnRelease, new View.OnClickListener() {
             @Override
             public void onClick(View view) {
-                sendKey(KeyEvent.KEYCODE_HOME);
+                releaseActiveCast();
             }
         });
         button(R.id.btnExit, new View.OnClickListener() {
@@ -362,6 +418,23 @@ public final class CastActivity extends Activity {
             public void onClick(View view) {
                 stopWatching();
                 finish();
+            }
+        });
+        status.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                if (!injector.isAttached() && !agentBringUpRunning) {
+                    openGuideOrRetry();
+                } else {
+                    showDiagnosticDialog();
+                }
+            }
+        });
+        status.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View view) {
+                showDiagnosticDialog();
+                return true;
             }
         });
 
@@ -399,11 +472,15 @@ public final class CastActivity extends Activity {
         appPanel = findViewById(R.id.appPanel);
         appList = (ListView) findViewById(R.id.appList);
         emptyHint = (TextView) findViewById(R.id.emptyHint);
+        alphaBar = (LinearLayout) findViewById(R.id.alphaBar);
         tabFavorite = (Button) findViewById(R.id.tabFavorite);
         tabAll = (Button) findViewById(R.id.tabAll);
+        btnSystemApps = (Button) findViewById(R.id.btnSystemApps);
         status = (TextView) findViewById(R.id.status);
         switchAuto = (Switch) findViewById(R.id.swAuto);
         btnQuick = (Button) findViewById(R.id.btnQuick);
+        btnRelease = (Button) findViewById(R.id.btnRelease);
+        updateReleaseButton();
     }
 
     /** 两条路径都要有的东西：仪表盘屏定位 + 特权通道客户端 + 收藏。 */
@@ -458,10 +535,16 @@ public final class CastActivity extends Activity {
                             return;
                         }
                         Log.w(TAG, "shell 通道建立失败：" + result);
+                        AppLog.w(TAG, "shell 通道建立失败：" + result);
                         // 没有授权就没有任何界面能救，交给引导页；首开自动那条隐性路径
                         // 本来就不建界面，交给它自己的超时如实报告。
                         if (!autoMode && !result.isReady()) {
-                            startActivity(new Intent(CastActivity.this, GuideActivity.class));
+                            Intent guide = new Intent(CastActivity.this, GuideActivity.class);
+                            if (result.state != null) {
+                                guide.putExtra(GuideActivity.EXTRA_INITIAL_STATE,
+                                        result.state.name());
+                            }
+                            startActivity(guide);
                         }
                         refreshStatus();
                     }
@@ -542,25 +625,60 @@ public final class CastActivity extends Activity {
             setStatus(getString(R.string.auto_off));
             return;
         }
-        // 绑定的依据必须是"此刻"的账号，不能拿界面上那份可能过期的缓存；
-        // 这是用户主动操作，允许同步读一次。
-        CarAccount.Info info = CarAccount.read(this);
-        account = info;
-        if (info.error != null || !info.loggedIn()) {
-            setStatus(getString(R.string.auto_need_account));
-            toast(getString(R.string.auto_need_account));
-            applyAutoSwitch();
-            return;
-        }
-        if (!autoCast.enable(info)) {
-            setStatus(getString(R.string.auto_bind_failed));
-            toast(getString(R.string.auto_bind_failed));
-            applyAutoSwitch();
-            return;
-        }
-        applyAutoSwitch();
-        applyTargetLabel();
-        setStatus(getString(R.string.auto_on) + info.display());
+        switchAuto.setEnabled(false);
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final CarAccount.Info info = CarAccount.read(CastActivity.this);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        switchAuto.setEnabled(true);
+                        account = info;
+                        if (info.error == null && info.loggedIn() && autoCast.enable(info)) {
+                            applyAutoSwitch();
+                            applyTargetLabel();
+                            setStatus(getString(R.string.auto_on) + info.display());
+                            return;
+                        }
+                        // 无法读取账号或账号未返回稳定 ID 时，提供“本车通用模式”作为兜底选项。
+                        new AlertDialog.Builder(CastActivity.this)
+                                .setTitle("首开自动账号绑定")
+                                .setMessage("未获取到有效 DiLink 账号（"
+                                        + (info.error != null ? info.error : "未登录或无账号 ID")
+                                        + "）。是否改为「本车通用模式」（每次开机首次打开本程序直接执行，不校验账号）？")
+                                .setPositiveButton("开启本车通用", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        autoCast.enableDeviceWide();
+                                        applyAutoSwitch();
+                                        applyTargetLabel();
+                                        setStatus(getString(R.string.auto_on_device));
+                                    }
+                                })
+                                .setNegativeButton("取消", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        applyAutoSwitch();
+                                        setStatus(getString(R.string.auto_need_account));
+                                    }
+                                })
+                                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                                    @Override
+                                    public void onCancel(DialogInterface dialog) {
+                                        applyAutoSwitch();
+                                    }
+                                })
+                                .show();
+                    }
+                });
+            }
+        }, "dashcast-auto-bind");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     /**
@@ -632,6 +750,7 @@ public final class CastActivity extends Activity {
      */
     private void runQuickCast(final AutoCast.Target target, final boolean persistentWatch,
             final boolean background, final Runnable onDone) {
+        final long seq = castSeq.incrementAndGet();
         quickCastOk = false;
         if (!session.isActive()) {
             String text = getString(R.string.status_no_display);
@@ -645,12 +764,8 @@ public final class CastActivity extends Activity {
         final int display = session.displayId();
         // TOUCH 不带 display，代理用的是它自己 SET_DISPLAY 记下的那块屏。
         injector.setDisplay(display);
-
-        // 先开看门再启动。`am start-activity --display N` 会把整条 root task 挪到主屏，
-        // 得先有人在后面把它拉回来；顺序反了就会出现"补点那一刻应用还在主屏"。
         watchedPackage = target.packageName;
         watchState = null;
-        injector.watch(target.packageName, display, persistentWatch);
 
         setStatus(getString(background ? R.string.auto_running : R.string.quick_running)
                 + target.label);
@@ -658,6 +773,9 @@ public final class CastActivity extends Activity {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
+                if (castSeq.get() != seq) {
+                    return;
+                }
                 int at = injector.taskDisplay(target.packageName);
                 AppLog.i(TAG, "投屏开始：目标=" + target.packageName
                         + " 目标屏=" + display + " 当前屏位=" + at);
@@ -671,9 +789,15 @@ public final class CastActivity extends Activity {
                     Log.i(TAG, "目标已有任务（在 display " + at + "），改为归位而非新启动");
                     if (injector.ensureOnDisplay(target.packageName, display,
                             TASK_SETTLE_TIMEOUT_MS)) {
+                        if (castSeq.get() != seq) {
+                            return;
+                        }
                         quickCastOk = true;
                         settleThenTap(target, display, onDone,
-                                at == display ? SETTLE_STEADY_MS : SETTLE_AFTER_MOVE_MS);
+                                at == display ? SETTLE_STEADY_MS : SETTLE_AFTER_MOVE_MS, seq);
+                        return;
+                    }
+                    if (castSeq.get() != seq) {
                         return;
                     }
                     // 归位没生效。**绝不能在这里报成功** —— 那会变成"点了没反应、
@@ -686,6 +810,9 @@ public final class CastActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (castSeq.get() != seq || isDestroyed()) {
+                                return;
+                            }
                             setStatus(fail);
                             toast(fail);
                             if (onDone != null) {
@@ -700,15 +827,21 @@ public final class CastActivity extends Activity {
                         new InjectClient.LaunchCallback() {
                             @Override
                             public void onResult(boolean success, String message) {
+                                if (castSeq.get() != seq) {
+                                    return;
+                                }
                                 if (success) {
                                     quickCastOk = true;
-                                    settleThenTap(target, display, onDone, SETTLE_AFTER_MOVE_MS);
+                                    settleThenTap(target, display, onDone, SETTLE_AFTER_MOVE_MS, seq);
                                     return;
                                 }
                                 final String text = getString(R.string.cast_failed) + message;
                                 runOnUiThread(new Runnable() {
                                     @Override
                                     public void run() {
+                                        if (castSeq.get() != seq || isDestroyed()) {
+                                            return;
+                                        }
                                         setStatus(text);
                                         toast(text);
                                         if (onDone != null) {
@@ -741,22 +874,54 @@ public final class CastActivity extends Activity {
      *
      * @return true 仅当确认已到歌词播放页
      */
-    private boolean tapUntilTargetPage(AutoCast.Target target, int display) {
-        float[] point = AutoCast.tapFor(CastActivity.this, target.packageName);
-        if (point == null) {
-            return true;
-        }
+    private boolean tapUntilTargetPage(AutoCast.Target target, int display, long seq) {
+        float[] fallbackPoint = AutoCast.tapFor(CastActivity.this, target.packageName);
         long deadline = SystemClock.uptimeMillis() + TARGET_DEADLINE_MS;
         int taps = 0;
-        while (SystemClock.uptimeMillis() < deadline) {
+        while (SystemClock.uptimeMillis() < deadline && castSeq.get() == seq) {
             // 每轮先归位：补点期间目标应用自己还会启动（冷启动 → 主界面，那次启动不带
             // display），整条 root task 会被拽回主屏。不先归位就判页，抓到的是车机自己的
             // 界面，点下去也点在别人身上（实测踩过：一次点在车机导航上）。
             if (!injector.ensureOnDisplay(target.packageName, display,
                     TAP_PLACEMENT_TIMEOUT_MS)) {
                 AppLog.w(TAG, "补点闭环：目标不在投屏屏 display " + display + " 上，先等它回来");
-                sleepQuietly(PAGE_POLL_MS);
+                sleepQuietly(WIDGET_POLL_MS);
                 continue;
+            }
+
+            PrivilegedClient priv = privileged;
+            PrivilegedClient.InspectResult inspect = (priv != null && priv.isReady())
+                    ? priv.inspectDisplay(display, target.packageName, CLUSTER_WIDTH, CLUSTER_HEIGHT)
+                    : null;
+            if (inspect != null && inspect.state != PrivilegedProtocol.INSPECT_UNAVAILABLE) {
+                AppLog.i(TAG, "补点闭环(控件)：state=" + inspect.state
+                        + " pos=" + inspect.clickX + "," + inspect.clickY
+                        + "（已点 " + taps + " 次）");
+                if (inspect.state == PrivilegedProtocol.INSPECT_TARGET) {
+                    AppLog.i(TAG, "补点闭环(控件)：已检测到目标页控件（共点 " + taps + " 次）");
+                    return true;
+                }
+                if (inspect.state == PrivilegedProtocol.INSPECT_HOME) {
+                    if (taps >= TAP_MAX_ATTEMPTS) {
+                        AppLog.w(TAG, "补点闭环(控件)：点了 " + taps + " 次仍停在首页");
+                        return false;
+                    }
+                    taps++;
+                    AppLog.i(TAG, "补点闭环(控件)：第 " + taps + " 次点击入口控件 "
+                            + inspect.clickX + "," + inspect.clickY + " → " + target.packageName);
+                    tapOnCluster(inspect.clickX, inspect.clickY);
+                    if (waitForTargetWidget(display, target.packageName, seq)) {
+                        AppLog.i(TAG, "补点闭环(控件)：点击后目标页控件已出现（共点 " + taps + " 次）");
+                        return true;
+                    }
+                    continue;
+                }
+                sleepQuietly(WIDGET_POLL_MS);
+                continue;
+            }
+
+            if (fallbackPoint == null) {
+                return true;
             }
             Bitmap frame = DashboardEye.grab(injector, CLUSTER_WIDTH, CLUSTER_HEIGHT);
             DashboardEye.Page page = DashboardEye.classify(frame);
@@ -776,9 +941,9 @@ public final class CastActivity extends Activity {
                     return false;
                 }
                 taps++;
-                AppLog.i(TAG, "补点闭环：第 " + taps + " 次点击 " + point[0] + "," + point[1]
-                        + " → " + target.packageName);
-                tapOnCluster(point[0], point[1]);
+                AppLog.i(TAG, "补点闭环：第 " + taps + " 次点击 "
+                        + fallbackPoint[0] + "," + fallbackPoint[1] + " → " + target.packageName);
+                tapOnCluster(fallbackPoint[0], fallbackPoint[1]);
                 sleepQuietly(TAP_SETTLE_MS);
                 continue;
             }
@@ -788,6 +953,29 @@ public final class CastActivity extends Activity {
             sleepQuietly(PAGE_POLL_MS);
         }
         AppLog.w(TAG, "补点闭环：等满 " + TARGET_DEADLINE_MS + " ms 仍未到歌词播放页");
+        return false;
+    }
+
+    private boolean waitForTargetWidget(int display, String pkg, long seq) {
+        long end = SystemClock.uptimeMillis() + WIDGET_TAP_SETTLE_MAX_MS;
+        while (SystemClock.uptimeMillis() < end && castSeq.get() == seq) {
+            sleepQuietly(WIDGET_POLL_MS);
+            if (castSeq.get() != seq) {
+                return false;
+            }
+            PrivilegedClient priv = privileged;
+            if (priv == null || !priv.isReady()) {
+                return false;
+            }
+            PrivilegedClient.InspectResult r =
+                    priv.inspectDisplay(display, pkg, CLUSTER_WIDTH, CLUSTER_HEIGHT);
+            if (r.state == PrivilegedProtocol.INSPECT_TARGET) {
+                return true;
+            }
+            if (r.state == PrivilegedProtocol.INSPECT_UNAVAILABLE) {
+                return false;
+            }
+        }
         return false;
     }
 
@@ -809,39 +997,64 @@ public final class CastActivity extends Activity {
      * 跨屏会触发整窗重排，重排没完点击不会命中。
      */
     private void settleThenTap(final AutoCast.Target target, final int display,
-            final Runnable onDone, final long settleMs) {
+            final Runnable onDone, final long settleMs, final long seq) {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
+                if (castSeq.get() != seq) {
+                    return;
+                }
                 // 闭环归位：不在投屏槽上就搬回去并回查，**不再只旁观**。
                 // 2026-09-24 实测：首开自动那次启动的任务被建在 display 0，旧实现只观察到
                 // 超时就放弃 —— 仪表槽 3/4 全程为空，用户在仪表屏上什么也看不到。
                 boolean placed = injector.ensureOnDisplay(target.packageName, display,
                         TASK_SETTLE_TIMEOUT_MS);
-                boolean ok = false;
+                if (castSeq.get() != seq) {
+                    return;
+                }
+                boolean tapped = false;
                 if (placed) {
-                    sleepQuietly(settleMs);
-                    ok = tapUntilTargetPage(target, display);
+                    PrivilegedClient priv = privileged;
+                    if (priv == null || !priv.isReady()) {
+                        sleepQuietly(settleMs);
+                    }
+                    if (castSeq.get() != seq) {
+                        return;
+                    }
+                    tapped = tapUntilTargetPage(target, display, seq);
+                    restoreMainFocusBestEffort();
                 } else {
                     AppLog.w(TAG, "投屏未生效：" + target.packageName
                             + " 未能在 display " + display + " 上归位");
                 }
-                final boolean reached = ok;
+                if (castSeq.get() != seq) {
+                    return;
+                }
+                final boolean castPlaced = placed;
+                final boolean pageReached = tapped;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        if (reached) {
-                            AppLog.i(TAG, "投屏完成：" + target.packageName
-                                    + " 已到目标页（display " + display + "）");
-                            // 交给守位服务：本界面马上要退场（首开自动那条链路跑完就 finish），
-                            // 屏位不变量不能再挂在界面线程上，否则应用自己一跳就丢投屏。
-                            CastGuardService.start(CastActivity.this, target.packageName,
-                                    display, target.label);
-                            setStatus(getString(R.string.quick_done) + target.label);
+                        if (castSeq.get() != seq || isDestroyed()) {
+                            return;
+                        }
+                        if (castPlaced) {
+                            quickCastOk = true;
+                            AppLog.i(TAG, "投屏落地：" + target.packageName
+                                    + "（display " + display + "，展开目标页=" + pageReached + "）");
+                            if (keepWatchAfterTarget()) {
+                                CastGuardService.start(CastActivity.this, target.packageName,
+                                        display, target.label);
+                            }
+                            updateReleaseButton();
+                            if (pageReached) {
+                                setStatus(getString(R.string.quick_done) + target.label);
+                            } else {
+                                String partial = getString(R.string.quick_partial) + target.label;
+                                setStatus(partial);
+                                toast(partial);
+                            }
                         } else {
-                            // 没到目标页就如实说，不能报"已投屏并展开"。
-                            // 而且要**说出来**：首开自动没有界面，不弹这一下的话
-                            // 用户只会看到"仪表盘上什么都没发生"（2026-09-24 实测踩过）。
                             quickCastOk = false;
                             final String incomplete =
                                     getString(R.string.quick_incomplete) + target.label;
@@ -850,9 +1063,6 @@ public final class CastActivity extends Activity {
                             setStatus(incomplete);
                             toast(incomplete);
                         }
-                        // 投屏这一刻 session 才变成 active，预览要在条件刚齐时补一次启动。
-                        // 判页抓帧走主连接、预览走预览连接，两者互不干扰 —— 所以这里不再是
-                        // 旧架构那种"重建被拆掉的镜像"，只是一次普通的按需启动（幂等）。
                         if (!autoMode) {
                             startPreviewIfReady();
                         }
@@ -902,18 +1112,27 @@ public final class CastActivity extends Activity {
                 .setText(open ? R.string.app_list_close : R.string.app_list);
     }
 
-    /** 收藏优先，其次按名称；标签计数与实际排序都从这里出，保证两边一致。 */
+    /** 收藏优先，其次按中文拼音/字母排序；默认隐藏系统应用，标签计数与列表保持一致。 */
     private void rebuildList() {
         final Set<String> marked = favorites.all();
         favoritePackages = marked;
         shownApps.clear();
+        int visibleAllCount = 0;
         for (AppRepo.Entry entry : allApps) {
-            if (favoritesOnly && !marked.contains(entry.packageName)) {
+            boolean allowed = showSystemApps || !entry.isSystem;
+            if (allowed) {
+                visibleAllCount++;
+            }
+            if (favoritesOnly) {
+                if (!marked.contains(entry.packageName)) {
+                    continue;
+                }
+            } else if (!allowed) {
                 continue;
             }
             shownApps.add(entry);
         }
-        final Collator collator = Collator.getInstance();
+        final Collator collator = Collator.getInstance(Locale.SIMPLIFIED_CHINESE);
         Collections.sort(shownApps, new Comparator<AppRepo.Entry>() {
             @Override
             public int compare(AppRepo.Entry a, AppRepo.Entry b) {
@@ -922,20 +1141,110 @@ public final class CastActivity extends Activity {
                 if (favoriteA != favoriteB) {
                     return favoriteA ? -1 : 1;
                 }
+                String ka = alphaBucketFor(a.label);
+                String kb = alphaBucketFor(b.label);
+                if (!ka.equals(kb)) {
+                    if ("#".equals(ka)) {
+                        return 1;
+                    }
+                    if ("#".equals(kb)) {
+                        return -1;
+                    }
+                    return ka.compareTo(kb);
+                }
                 return collator.compare(a.label, b.label);
             }
         });
         appAdapter.notifyDataSetChanged();
-        updateTabs(marked.size());
+        updateTabs(marked.size(), visibleAllCount);
+        rebuildAlphaBar();
         emptyHint.setText(allApps.isEmpty()
                 ? getString(R.string.empty_all) : getString(R.string.empty_favorite));
     }
 
-    private void updateTabs(int favoriteCount) {
+    /** 为「全部」标签生成纯触控侧边首字母索引条（支持中文拼音 A-Z 归类）。 */
+    private void rebuildAlphaBar() {
+        if (alphaBar == null) {
+            return;
+        }
+        alphaBar.removeAllViews();
+        if (favoritesOnly || shownApps.isEmpty()) {
+            alphaBar.setVisibility(View.GONE);
+            return;
+        }
+        final Map<String, Integer> anchors = new LinkedHashMap<String, Integer>();
+        for (int i = 0; i < shownApps.size(); i++) {
+            AppRepo.Entry entry = shownApps.get(i);
+            String key = favoritePackages.contains(entry.packageName)
+                    ? "★" : alphaBucketFor(entry.label);
+            if (!anchors.containsKey(key)) {
+                anchors.put(key, i);
+            }
+        }
+        if (anchors.size() <= 1) {
+            alphaBar.setVisibility(View.GONE);
+            return;
+        }
+        alphaBar.setVisibility(View.VISIBLE);
+        for (final Map.Entry<String, Integer> item : anchors.entrySet()) {
+            TextView tv = new TextView(this);
+            tv.setText(item.getKey());
+            tv.setTextColor(0xCCFFFFFF);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tv.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            tv.setLayoutParams(lp);
+            tv.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    appList.setSelection(item.getValue());
+                }
+            });
+            alphaBar.addView(tv);
+        }
+    }
+
+    private String alphaBucketFor(String rawLabel) {
+        String label = rawLabel == null ? "" : rawLabel.trim();
+        if (label.isEmpty()) {
+            return "#";
+        }
+        char first = Character.toUpperCase(label.charAt(0));
+        if (first >= 'A' && first <= 'Z') {
+            return String.valueOf(first);
+        }
+        try {
+            if (pinyinAlphaIndex == null) {
+                pinyinAlphaIndex = new AlphabeticIndex<Void>(Locale.SIMPLIFIED_CHINESE)
+                        .addLabels(Locale.ENGLISH)
+                        .buildImmutableIndex();
+            }
+            int bucketIdx = pinyinAlphaIndex.getBucketIndex(label);
+            if (bucketIdx >= 0) {
+                String bucket = pinyinAlphaIndex.getBucket(bucketIdx).getLabel();
+                if (bucket != null && bucket.length() == 1) {
+                    char b = Character.toUpperCase(bucket.charAt(0));
+                    if (b >= 'A' && b <= 'Z') {
+                        return String.valueOf(b);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "#";
+    }
+
+    private void updateTabs(int favoriteCount, int visibleAllCount) {
         tabFavorite.setText(getString(R.string.tab_favorite) + " " + favoriteCount);
-        tabAll.setText(getString(R.string.tab_all) + " " + allApps.size());
+        tabAll.setText(getString(R.string.tab_all) + " " + visibleAllCount);
         tabFavorite.setTextColor(favoritesOnly ? TAB_ACTIVE_COLOR : TAB_IDLE_COLOR);
         tabAll.setTextColor(favoritesOnly ? TAB_IDLE_COLOR : TAB_ACTIVE_COLOR);
+        if (btnSystemApps != null) {
+            btnSystemApps.setText(showSystemApps
+                    ? R.string.system_apps_on : R.string.system_apps_off);
+            btnSystemApps.setTextColor(showSystemApps ? TAB_ACTIVE_COLOR : TAB_IDLE_COLOR);
+        }
     }
 
     private void toggleFavorite(AppRepo.Entry entry) {
@@ -951,12 +1260,17 @@ public final class CastActivity extends Activity {
      * （实测 24 vs 74）。
      */
     private void requestApps() {
+        if (appsLoading) {
+            return;
+        }
+        appsLoading = true;
         injector.listApps(new InjectClient.AppsCallback() {
             @Override
             public void onApps(final List<AppRepo.Entry> loaded) {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        appsLoading = false;
                         allApps.clear();
                         allApps.addAll(loaded);
                         rebuildList();
@@ -967,40 +1281,78 @@ public final class CastActivity extends Activity {
     }
 
     /**
-     * 启动必须交给 uid-2000 代理：AMS 会拒绝普通应用把非多屏应用送上副屏
-     * （实测 "Permission Denial: ... with launchDisplayId=N"）。
+     * 统一采用闭环投放：先查是否已有活任务，有则直接搬回；无则启动并用 ensureOnDisplay 回查落位。
      */
     private void launchOnDashboard(final AppRepo.Entry entry) {
         if (!session.isActive()) {
             setStatus(getString(R.string.status_no_display));
             return;
         }
+        final long seq = castSeq.incrementAndGet();
         setPanelOpen(false);
         setStatus(getString(R.string.launching) + entry.label);
-        injector.launch(session.displayId(), entry.packageName, entry.activityName,
-                new InjectClient.LaunchCallback() {
-                    @Override
-                    public void onResult(final boolean success, final String message) {
-                        runOnUiThread(new Runnable() {
+        final int display = session.displayId();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (castSeq.get() != seq) {
+                    return;
+                }
+                int at = injector.taskDisplay(entry.packageName);
+                AppLog.i(TAG, "列表投屏：" + entry.packageName
+                        + " 目标屏=" + display + " 当前屏位=" + at);
+                if (at >= 0) {
+                    boolean moved = injector.ensureOnDisplay(entry.packageName, display,
+                            TASK_SETTLE_TIMEOUT_MS);
+                    finishLaunchOnUi(entry, display, moved,
+                            moved ? "" : getString(R.string.cast_move_failed), seq);
+                    return;
+                }
+                injector.launch(display, entry.packageName, entry.activityName,
+                        new InjectClient.LaunchCallback() {
                             @Override
-                            public void run() {
-                                setStatus(success ? getString(R.string.cast_ok) + entry.label
-                                        : getString(R.string.cast_failed) + message);
-                                if (success) {
-                                    // 投上去之后立刻看住它：应用自己发起的启动不带 display，
-                                    // 会把整条 root task 挪回主屏（实测：B 站点视频卡）。
-                                    watchedPackage = entry.packageName;
-                                    watchState = null;
-                                    injector.watch(entry.packageName, session.displayId(), false);
-                                    // 界面级的看门只覆盖"界面还在"的那段；投屏要活到用户收回，
-                                    // 所以同时交给守位服务（它不随界面退出）。
-                                    CastGuardService.start(CastActivity.this, entry.packageName,
-                                            session.displayId(), entry.label);
+                            public void onResult(boolean success, String message) {
+                                if (castSeq.get() != seq) {
+                                    return;
                                 }
+                                if (!success) {
+                                    finishLaunchOnUi(entry, display, false, message, seq);
+                                    return;
+                                }
+                                boolean placed = injector.ensureOnDisplay(entry.packageName,
+                                        display, TASK_SETTLE_TIMEOUT_MS);
+                                finishLaunchOnUi(entry, display, placed,
+                                        placed ? "" : getString(R.string.cast_move_failed), seq);
                             }
                         });
-                    }
-                });
+            }
+        }, "dashcast-list-launch");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void finishLaunchOnUi(final AppRepo.Entry entry, final int display,
+            final boolean success, final String message, final long seq) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (castSeq.get() != seq || isDestroyed()) {
+                    return;
+                }
+                setStatus(success ? getString(R.string.cast_ok) + entry.label
+                        : getString(R.string.cast_failed) + message);
+                if (success) {
+                    watchedPackage = entry.packageName;
+                    watchState = null;
+                    CastGuardService.start(CastActivity.this, entry.packageName,
+                            display, entry.label);
+                    updateReleaseButton();
+                    refreshStatus();
+                } else {
+                    toast(getString(R.string.cast_failed) + message);
+                }
+            }
+        });
     }
 
     // ---- 仪表盘预览 --------------------------------------------------------
@@ -1102,6 +1454,9 @@ public final class CastActivity extends Activity {
         boolean fallback = mode == PreviewMode.FALLBACK;
         preview.setVisibility(fallback ? View.GONE : View.VISIBLE);
         previewFallback.setVisibility(fallback ? View.VISIBLE : View.GONE);
+        if (mode == PreviewMode.IDLE) {
+            previewFallback.setImageDrawable(null);
+        }
         if (!fallback && previewSurface == null && preview.isAvailable()) {
             attachPreviewSurface(preview.getSurfaceTexture());
         }
@@ -1147,6 +1502,8 @@ public final class CastActivity extends Activity {
         if (privileged.setPreviewSurface(surface)) {
             previewBound = true;
             Log.i(TAG, "仪表屏画面已接到预览 Surface");
+            uiHandler.removeCallbacks(staticUnmaskRunnable);
+            uiHandler.postDelayed(staticUnmaskRunnable, STATIC_UNMASK_DELAY_MS);
             return;
         }
         // 通道在、但接不上（跨进程传 Surface 被拒 / 对端已死）—— 退回抓帧。
@@ -1183,6 +1540,7 @@ public final class CastActivity extends Activity {
         if (previewMode == PreviewMode.FALLBACK || !previewStarted) {
             return;
         }
+        uiHandler.removeCallbacks(staticUnmaskRunnable);
         Log.w(TAG, "预览降级为抓帧：" + reason);
         fallbackReason = reason;
         detachPreviewSurface();
@@ -1264,7 +1622,7 @@ public final class CastActivity extends Activity {
                 }
                 // 这里在**预览线程**上。PNG 解码是纯 CPU 活（1920x720 约几十毫秒），
                 // 放到 UI 线程会直接把界面卡住，所以就地解完、只把 Bitmap 递过去。
-                Bitmap frame = BitmapFactory.decodeByteArray(png, 0, png.length);
+                final Bitmap frame = BitmapFactory.decodeByteArray(png, 0, png.length);
                 if (frame == null) {
                     previewFrameBusy.set(false);
                     return;
@@ -1272,6 +1630,12 @@ public final class CastActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (!previewStarted || previewMode != PreviewMode.FALLBACK
+                                || isFinishing() || isDestroyed()) {
+                            frame.recycle();
+                            previewFrameBusy.set(false);
+                            return;
+                        }
                         previewFallback.setImageBitmap(frame);
                         if (!previewing) {
                             // 只在"从没有画面"变成"有画面"时刷一次状态行，
@@ -1330,6 +1694,7 @@ public final class CastActivity extends Activity {
      * 画面先断、display 还挂着，中间那一瞬是黑屏。
      */
     private void stopPreviewIfRunning() {
+        uiHandler.removeCallbacks(staticUnmaskRunnable);
         previewStarted = false;
         previewBound = false;
         // 门闩也要复位：否则"上一帧还没上屏就被停掉"会把下一轮降级预览永久锁死。
@@ -1376,19 +1741,35 @@ public final class CastActivity extends Activity {
         injector.tap(x, y);
     }
 
+    /** 把可能被副屏预览/自动补点带走的输入焦点还给主屏顶层可见任务。 */
+    private void restoreMainFocusBestEffort() {
+        if (privileged != null && privileged.isReady()) {
+            if (privileged.restoreMainFocus()) {
+                return;
+            }
+        }
+        injector.restoreMainFocus();
+    }
+
     // ---- 生命周期 ----------------------------------------------------------
 
     @Override
     protected void onResume() {
         super.onResume();
-        // 心跳线程按需起：onDestroy 会把它收掉，重建界面时这里再拉起来。
-        if (heartbeatHandler == null) {
-            heartbeatThread = new HandlerThread("dashcast-heartbeat");
-            heartbeatThread.start();
-            heartbeatHandler = new Handler(heartbeatThread.getLooper());
+        if (!autoMode) {
+            // 心跳线程按需起：onDestroy 会把它收掉，重建界面时这里再拉起来。
+            if (heartbeatHandler == null) {
+                heartbeatThread = new HandlerThread("dashcast-heartbeat");
+                heartbeatThread.start();
+                heartbeatHandler = new Handler(heartbeatThread.getLooper());
+            }
+            heartbeatHandler.removeCallbacks(heartbeat);
+            heartbeatHandler.post(heartbeat);
         }
-        heartbeatHandler.removeCallbacks(heartbeat);
-        heartbeatHandler.post(heartbeat);
+        if (!autoMode && injector.isAttached() && allApps.isEmpty()) {
+            requestApps();
+        }
+        updateReleaseButton();
         // 镜像跟着可见性走：前台才建，后台就拆，与心跳的生命周期保持一致，
         // 否则会出现"心跳停了→代理以为客户端走了→重建镜像"的循环。
         startPreviewIfReady();
@@ -1421,6 +1802,7 @@ public final class CastActivity extends Activity {
             heartbeatThread = null;
         }
         heartbeatHandler = null;
+        uiHandler.removeCallbacksAndMessages(null);
         touchExecutor.shutdown();
         super.onDestroy();
     }
@@ -1456,10 +1838,13 @@ public final class CastActivity extends Activity {
         } else if (previewing) {
             text += " · 预览中";
         }
-        if (watchedPackage != null) {
-            // 代理的备注（看门中 / 已搬回 N 次）优先；还没取到就显示看门中。
-            text += " · " + (watchState == null || watchState.note.isEmpty()
-                    ? "看门中" : watchState.note);
+        String guardPkg = CastGuardService.activePackage();
+        String guardLabel = CastGuardService.activeLabel();
+        if (guardPkg != null) {
+            text += " · " + getString(R.string.guard_active_prefix)
+                    + (guardLabel != null && !guardLabel.isEmpty() ? guardLabel : guardPkg);
+        } else if (watchedPackage != null) {
+            text += " · 看门中";
         }
         if (!injector.isAttached()) {
             // 「正在拉起」和「拉起失败」是两种不同的用户可见状态，不能都糊成"未连接"：
@@ -1470,14 +1855,140 @@ public final class CastActivity extends Activity {
         setStatus(text);
     }
 
+    private void updateReleaseButton() {
+        if (btnRelease == null) {
+            return;
+        }
+        boolean active = CastGuardService.activePackage() != null || watchedPackage != null;
+        btnRelease.setVisibility(active ? View.VISIBLE : View.GONE);
+    }
+
+    private void releaseActiveCast() {
+        castSeq.incrementAndGet();
+        watchedPackage = null;
+        watchState = null;
+        CastGuardService.release(this);
+        updateReleaseButton();
+        setStatus(getString(R.string.releasing));
+    }
+
+    private void openGuideOrRetry() {
+        agentBringUpStarted = false;
+        Intent guide = new Intent(this, GuideActivity.class);
+        startActivity(guide);
+    }
+
+    private void showDiagnosticDialog() {
+        final String baseTopology = "投屏槽位: display " + session.displayId()
+                + "（枚举=" + session.foundByName() + "）\n"
+                + "主投影屏: display " + session.projectionDisplayId() + "\n"
+                + "ADB 通道: " + (injector.isAttached() ? "已连接" : "未连接") + "\n"
+                + "预览模式: " + previewMode
+                + (fallbackReason.isEmpty() ? "" : "（" + fallbackReason + "）") + "\n"
+                + "后台守位: " + (CastGuardService.activePackage() == null
+                        ? "无" : CastGuardService.activeLabel() + " (" + CastGuardService.activePackage() + ")") + "\n"
+                + "落盘日志: " + (AppLog.path() == null ? "不可用" : AppLog.path());
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String privStatus = (privileged != null && privileged.isReady()) ? "uid 2000 存活" : "未就绪";
+                String fp = "读取失败";
+                try {
+                    fp = AdbKeyStore.loadOrCreate(CastActivity.this).fingerprint();
+                } catch (Throwable ignored) {
+                }
+                final String tail = readLogTail(AppLog.path(), 8);
+                final String fullMsg = baseTopology + "\n特权进程: " + privStatus + "\nADB 指纹: " + fp
+                        + (tail.isEmpty() ? "" : "\n\n最近日志:\n" + tail);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        AlertDialog.Builder b = new AlertDialog.Builder(CastActivity.this)
+                                .setTitle("车机本地诊断")
+                                .setMessage(fullMsg)
+                                .setNegativeButton("关闭", null);
+                        if (previewMode == PreviewMode.FALLBACK) {
+                            b.setPositiveButton("重试直通预览", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    stopPreviewIfRunning();
+                                    startPreviewIfReady();
+                                }
+                            });
+                        } else if (!injector.isAttached()) {
+                            b.setPositiveButton("去授权/重连", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    openGuideOrRetry();
+                                }
+                            });
+                        }
+                        b.show();
+                    }
+                });
+            }
+        }, "dashcast-diag").start();
+    }
+
+    private static String readLogTail(String path, int maxLines) {
+        if (path == null) {
+            return "";
+        }
+        File f = new File(path);
+        if (!f.isFile()) {
+            return "";
+        }
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new FileReader(f));
+            List<String> lines = new ArrayList<String>();
+            String line;
+            while ((line = br.readLine()) != null) {
+                lines.add(line);
+                if (lines.size() > maxLines) {
+                    lines.remove(0);
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (String l : lines) {
+                sb.append(l).append('\n');
+            }
+            return sb.toString().trim();
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (br != null) {
+                try {
+                    br.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     // ---- 动作 --------------------------------------------------------------
 
-    private void sendKey(int keyCode) {
+    private void sendKey(final int keyCode) {
         if (!session.isActive()) {
             setStatus(getString(R.string.status_no_display));
             return;
         }
-        injector.key(keyCode);
+        if (!touchExecutor.isShutdown()) {
+            touchExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (privileged != null
+                            && privileged.key(keyCode, KeyEvent.ACTION_DOWN)
+                            && privileged.key(keyCode, KeyEvent.ACTION_UP)) {
+                        return;
+                    }
+                    injector.key(keyCode);
+                }
+            });
+        }
     }
 
     private void setStatus(String text) {
@@ -1525,6 +2036,22 @@ public final class CastActivity extends Activity {
                     toggleFavorite(entry);
                 }
             });
+
+            TextView quick = (TextView) row.findViewById(R.id.rowQuick);
+            if (quick != null) {
+                boolean isCurrentQuick = entry.packageName.equals(autoCast.target().packageName);
+                quick.setText(isCurrentQuick ? R.string.quick_current : R.string.quick_set);
+                quick.setTextColor(isCurrentQuick ? TAB_ACTIVE_COLOR : 0x99FFFFFF);
+                quick.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View view) {
+                        autoCast.setCustomTarget(entry.packageName, entry.activityName, entry.label);
+                        applyTargetLabel();
+                        appAdapter.notifyDataSetChanged();
+                        setStatus(getString(R.string.quick_set_done) + entry.label);
+                    }
+                });
+            }
             return row;
         }
     }

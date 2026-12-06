@@ -23,9 +23,13 @@ public final class AutoCast {
     private static final String PREFS = "dashcast";
 
     private static final String KEY_ENABLED = "auto_enabled";
+    private static final String KEY_DEVICE_SCOPE = "auto_device_scope";
     private static final String KEY_USER_ID = "auto_user_id";
     private static final String KEY_USER_LABEL = "auto_user_label";
     private static final String KEY_BOOT = "auto_last_boot";
+    private static final String KEY_CUSTOM_PKG = "quick_custom_package";
+    private static final String KEY_CUSTOM_ACT = "quick_custom_activity";
+    private static final String KEY_CUSTOM_LABEL = "quick_custom_label";
 
     /** 两次 bootMarker 相差小于这个值就算同一次开机，容忍时钟被校时。 */
     private static final long BOOT_SAME_TOLERANCE_MS = 60000L;
@@ -58,16 +62,39 @@ public final class AutoCast {
      * 它放在资源里（res/values/quick_taps.xml）而不是写死在逻辑里：换应用改一行。
      */
     public Target target() {
+        String customPkg = prefs.getString(KEY_CUSTOM_PKG, "");
+        String customAct = prefs.getString(KEY_CUSTOM_ACT, "");
+        String customLabel = prefs.getString(KEY_CUSTOM_LABEL, "");
+        if (customPkg.length() > 0 && customAct.length() > 0) {
+            return new Target(customPkg, customAct,
+                    customLabel.length() > 0 ? customLabel : customPkg);
+        }
         return new Target(
                 context.getString(R.string.quick_package),
                 context.getString(R.string.quick_activity),
                 context.getString(R.string.quick_label));
     }
 
+    public void setCustomTarget(String packageName, String activityName, String label) {
+        if (packageName == null || packageName.isEmpty()
+                || activityName == null || activityName.isEmpty()) {
+            return;
+        }
+        prefs.edit()
+                .putString(KEY_CUSTOM_PKG, packageName)
+                .putString(KEY_CUSTOM_ACT, activityName)
+                .putString(KEY_CUSTOM_LABEL, label == null ? packageName : label)
+                .apply();
+    }
+
     // ---- 首开自动开关 ------------------------------------------------------
 
     public boolean enabled() {
         return prefs.getBoolean(KEY_ENABLED, false);
+    }
+
+    public boolean isDeviceScope() {
+        return prefs.getBoolean(KEY_DEVICE_SCOPE, false);
     }
 
     public String userId() {
@@ -102,6 +129,7 @@ public final class AutoCast {
                 + " 昵称长度=" + account.nickName().length() + " 车主=" + account.carOwner());
         prefs.edit()
                 .putBoolean(KEY_ENABLED, true)
+                .putBoolean(KEY_DEVICE_SCOPE, false)
                 .putString(KEY_USER_ID, id)
                 .putString(KEY_USER_LABEL, label == null ? "" : label)
                 // 重新绑定 = 重新武装：清掉"本次开机已执行"。
@@ -109,6 +137,18 @@ public final class AutoCast {
                 .remove(KEY_BOOT)
                 .apply();
         return true;
+    }
+
+    /** 兜底模式：不校验 DiLink 账号，本车每次开机首次打开本程序都自动执行。 */
+    public void enableDeviceWide() {
+        prefs.edit()
+                .putBoolean(KEY_ENABLED, true)
+                .putBoolean(KEY_DEVICE_SCOPE, true)
+                .remove(KEY_USER_ID)
+                .remove(KEY_USER_LABEL)
+                .remove(KEY_BOOT)
+                .apply();
+        Log.i(TAG, "首开自动绑定：本车通用模式（不校验账号）");
     }
 
     /**
@@ -135,15 +175,17 @@ public final class AutoCast {
             Log.i(TAG, "首开自动跳过：开关未开");
             return false;
         }
-        if (account == null || account.error != null || !account.loggedIn()) {
-            Log.i(TAG, "首开自动跳过：账号不可用");
-            return false;
-        }
-        String want = userId();
-        if (want.length() == 0 || !want.equals(account.identity())) {
-            Log.i(TAG, "首开自动跳过：当前账号与绑定账号不一致（键来源="
-                    + account.identitySource() + "）");
-            return false;
+        if (!isDeviceScope()) {
+            if (account == null || account.error != null || !account.loggedIn()) {
+                Log.i(TAG, "首开自动跳过：账号不可用");
+                return false;
+            }
+            String want = userId();
+            if (want.length() == 0 || !want.equals(account.identity())) {
+                Log.i(TAG, "首开自动跳过：当前账号与绑定账号不一致（键来源="
+                        + account.identitySource() + "）");
+                return false;
+            }
         }
         long now = bootMarker();
         long last = prefs.getLong(KEY_BOOT, Long.MIN_VALUE);

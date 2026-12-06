@@ -112,9 +112,27 @@ public final class CastGuardService extends Service {
     private HandlerThread thread;
     private Handler handler;
 
-    private volatile String targetPackage;
-    private volatile int guardDisplay = -1;
-    private volatile String targetLabel = "";
+    private static volatile String sActivePackage;
+    private static volatile String sActiveLabel;
+    private static volatile int sActiveDisplay = -1;
+
+    public static String activePackage() {
+        return sActivePackage;
+    }
+
+    public static String activeLabel() {
+        return sActiveLabel;
+    }
+
+    public static int activeDisplay() {
+        return sActiveDisplay;
+    }
+
+    private final Object stateLock = new Object();
+    private String targetPackage;
+    private int guardDisplay = -1;
+    private String targetLabel = "";
+    private long guardGeneration;
 
     /**
      * 投屏成立时刻（设备墙钟）。只认这之后的启动记录 —— 否则用户投屏之前那次"点图标"
@@ -137,22 +155,28 @@ public final class CastGuardService extends Service {
     private final Runnable patrol = new Runnable() {
         @Override
         public void run() {
-            String pkg = targetPackage;
-            int display = guardDisplay;
+            final String pkg;
+            final int display;
+            final long gen;
+            synchronized (stateLock) {
+                pkg = targetPackage;
+                display = guardDisplay;
+                gen = guardGeneration;
+            }
             if (pkg == null || display < 0) {
                 stopSelf();
                 return;
             }
             // ① 先问"用户是不是自己把它叫回来了"。**必须在归位之前问**：
             //    一旦先搬回仪表屏，用户的操作就已经被撤销了，再谈尊重用户意图没有意义。
-            if (userCalledItBack(pkg)) {
+            if (userCalledItBack(pkg, display, gen)) {
                 return;
             }
             int at = injector().taskDisplay(pkg);
             if (at < 0) {
                 // 任务没了：用户把它结束掉了，守位到此为止（不留一条永远搬不动的看门）。
                 AppLog.i(TAG, "守位结束：" + pkg + " 的任务已不存在");
-                release(false);
+                release(false, pkg, display, gen);
                 return;
             }
             if (at != display) {
@@ -160,8 +184,16 @@ public final class CastGuardService extends Service {
                 AppLog.i(TAG, (ok ? "守位：把 " : "守位失败：") + pkg + " 从 display " + at
                         + " 拉回 display " + display);
             }
+            if (display != Display.DEFAULT_DISPLAY) {
+                injector().restoreMainFocus();
+            }
             Handler h = handler;
             if (h != null) {
+                synchronized (stateLock) {
+                    if (guardGeneration != gen) {
+                        return;
+                    }
+                }
                 h.postDelayed(this, INTERVAL_MS);
             }
         }
@@ -179,7 +211,7 @@ public final class CastGuardService extends Service {
      *
      * @return true 表示投屏已结束（服务已停），调用方不必再巡检
      */
-    private boolean userCalledItBack(String pkg) {
+    private boolean userCalledItBack(String pkg, int display, long gen) {
         long now = System.currentTimeMillis();
         String log = injector().recentStartLog();
         if (log == null) {
@@ -197,7 +229,7 @@ public final class CastGuardService extends Service {
         }
         AppLog.i(TAG, "用户从桌面打开了 " + pkg + "（" + hit.describe() + "）"
                 + " → 投屏按其意图结束，任务留在主屏");
-        release(true);
+        release(true, pkg, display, gen);
         return true;
     }
 
@@ -216,8 +248,12 @@ public final class CastGuardService extends Service {
 
     /** 用户主动收回：搬回主屏并停服务。 */
     public static void release(Context context) {
-        context.startService(new Intent(context, CastGuardService.class)
-                .setAction(ACTION_RELEASE));
+        try {
+            context.startService(new Intent(context, CastGuardService.class)
+                    .setAction(ACTION_RELEASE));
+        } catch (IllegalStateException ignored) {
+            // 后台服务未运行时不强起
+        }
     }
 
     @Override
@@ -230,18 +266,49 @@ public final class CastGuardService extends Service {
         AppLog.init(this);
         String action = intent == null ? null : intent.getAction();
         if (ACTION_RELEASE.equals(action)) {
-            release(true);
+            final long gen;
+            final String pkg;
+            final int display;
+            synchronized (stateLock) {
+                gen = ++guardGeneration;
+                pkg = targetPackage;
+                display = guardDisplay;
+                targetPackage = null;
+                guardDisplay = -1;
+                sActivePackage = null;
+                sActiveLabel = null;
+                sActiveDisplay = -1;
+            }
+            ensureThread();
+            handler.removeCallbacks(patrol);
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    release(true, pkg, display, gen);
+                }
+            });
             return START_NOT_STICKY;
         }
         String pkg = intent == null ? null : intent.getStringExtra(EXTRA_PACKAGE);
         if (pkg == null) {
-            // 没有目标就没得守（例如被系统重建）。如实收工，不假装在工作。
+            // API 26+ 若经 startForegroundService 启动，stopSelf 前必须先调 startForeground，
+            // 否则会触发 ForegroundServiceDidNotStartInTimeException。
+            startForeground(NOTIFICATION_ID, buildNotification());
+            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-        targetPackage = pkg;
-        guardDisplay = intent.getIntExtra(EXTRA_DISPLAY, -1);
-        targetLabel = intent.getStringExtra(EXTRA_LABEL);
+        int display = intent.getIntExtra(EXTRA_DISPLAY, -1);
+        String label = intent.getStringExtra(EXTRA_LABEL);
+        synchronized (stateLock) {
+            guardGeneration++;
+            targetPackage = pkg;
+            guardDisplay = display;
+            targetLabel = label;
+            sActivePackage = pkg;
+            sActiveLabel = label == null ? pkg : label;
+            sActiveDisplay = display;
+        }
         // 用户意图判据的基准点：只看这之后的启动记录。
         establishedAtMs = System.currentTimeMillis();
         ignoredUids = ignoredUidsFor(pkg);
@@ -250,7 +317,7 @@ public final class CastGuardService extends Service {
         ensureThread();
         handler.removeCallbacks(patrol);
         handler.post(patrol);
-        AppLog.i(TAG, "守位开始：" + pkg + " 必须留在 display " + guardDisplay
+        AppLog.i(TAG, "守位开始：" + pkg + " 必须留在 display " + display
                 + "（每 " + (INTERVAL_MS / 1000) + "s 巡检一次，"
                 + "收回入口=通知按钮 / 桌面图标）");
         return START_NOT_STICKY;
@@ -280,9 +347,7 @@ public final class CastGuardService extends Service {
      * @param moveHome true = 用户主动收回，把目标搬回主屏 0（他要接着在中控上用）；
      *                 false = 任务已经没了/没必要搬，直接停。
      */
-    private void release(boolean moveHome) {
-        String pkg = targetPackage;
-        int display = guardDisplay;
+    private void release(boolean moveHome, String pkg, int display, long gen) {
         if (moveHome && pkg != null && display >= 0) {
             int at = injector().taskDisplay(pkg);
             if (at >= 0 && at != Display.DEFAULT_DISPLAY) {
@@ -292,10 +357,20 @@ public final class CastGuardService extends Service {
                         + " 搬向 display " + Display.DEFAULT_DISPLAY);
             }
         }
-        targetPackage = null;
-        guardDisplay = -1;
-        if (handler != null) {
-            handler.removeCallbacks(patrol);
+        // 收回搬屏期间若已有新的 ACTION_GUARD 进来，绝不能把新会话清掉或停掉服务。
+        synchronized (stateLock) {
+            if (guardGeneration != gen) {
+                return;
+            }
+            targetPackage = null;
+            guardDisplay = -1;
+            sActivePackage = null;
+            sActiveLabel = null;
+            sActiveDisplay = -1;
+        }
+        Handler h = handler;
+        if (h != null) {
+            h.removeCallbacks(patrol);
         }
         stopForeground(true);
         stopSelf();
@@ -312,6 +387,11 @@ public final class CastGuardService extends Service {
 
     @Override
     public void onDestroy() {
+        synchronized (stateLock) {
+            sActivePackage = null;
+            sActiveLabel = null;
+            sActiveDisplay = -1;
+        }
         if (handler != null) {
             handler.removeCallbacks(patrol);
         }

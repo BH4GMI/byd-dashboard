@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.os.Parcel;
 import android.os.Process;
 import android.os.RemoteException;
+import android.view.KeyEvent;
 import android.view.Surface;
 
 import java.lang.reflect.Method;
@@ -39,10 +40,22 @@ public final class PrivilegedProcess {
 
     private static final int DEFAULT_TARGET_DISPLAY = 2;
 
+    private static final long RESTORE_FOCUS_DELAY_MS = 80L;
+
     private static PreviewDisplay preview;
     private static InputInjector injector;
+    private static MainFocusRestorer focusRestorer;
+    private static DisplayInspector displayInspector;
+    private static Handler mainHandler;
     private static Context context;
     private static int targetDisplay = DEFAULT_TARGET_DISPLAY;
+
+    private static final Runnable restoreFocusRunnable = new Runnable() {
+        @Override
+        public void run() {
+            restoreMainFocusNow();
+        }
+    };
 
     public static void main(String[] args) {
         boolean selfTest = false;
@@ -75,6 +88,7 @@ public final class PrivilegedProcess {
 
         try {
             context = initContext();
+            mainHandler = new Handler(Looper.getMainLooper());
             log("Context OK: packageName=" + context.getPackageName());
         } catch (Throwable t) {
             log("拿 Context 失败: " + t);
@@ -99,6 +113,13 @@ public final class PrivilegedProcess {
             log("预览目标解析失败，预览不可用: " + t);
         }
 
+        try {
+            focusRestorer = MainFocusRestorer.create();
+            log("MainFocusRestorer OK");
+        } catch (Throwable t) {
+            log("MainFocusRestorer 初始化失败: " + t);
+        }
+
         if (selfTest) {
             log("自检结束：Context=" + (context != null)
                     + " injector=" + (injector != null)
@@ -115,6 +136,7 @@ public final class PrivilegedProcess {
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
             public void run() {
                 detachPreview();
+                closeInspector();
             }
         }, "dashcast-priv-cleanup"));
 
@@ -173,6 +195,7 @@ public final class PrivilegedProcess {
                 case PrivilegedProtocol.CODE_CLEAR_SURFACE: {
                     data.enforceInterface(PrivilegedProtocol.DESCRIPTOR);
                     detachPreview();
+                    restoreMainFocusNow();
                     if (reply != null) {
                         reply.writeInt(1);
                     }
@@ -187,6 +210,10 @@ public final class PrivilegedProcess {
                     long eventTime = data.readLong();
                     InputInjector inj = injector;
                     boolean ok = inj != null && inj.touch(action, x, y, downTime, eventTime);
+                    if (ok && (action == PrivilegedProtocol.TOUCH_UP
+                            || action == PrivilegedProtocol.TOUCH_CANCEL)) {
+                        scheduleRestoreMainFocus();
+                    }
                     if (reply != null) {
                         reply.writeInt(ok ? 1 : 0);
                     }
@@ -198,6 +225,9 @@ public final class PrivilegedProcess {
                     int keyAction = data.readInt();
                     InputInjector inj = injector;
                     boolean ok = inj != null && inj.key(keyCode, keyAction);
+                    if (ok && keyAction == KeyEvent.ACTION_UP) {
+                        scheduleRestoreMainFocus();
+                    }
                     if (reply != null) {
                         reply.writeInt(ok ? 1 : 0);
                     }
@@ -216,11 +246,34 @@ public final class PrivilegedProcess {
                 }
                 case PrivilegedProtocol.CODE_SHUTDOWN: {
                     data.enforceInterface(PrivilegedProtocol.DESCRIPTOR);
+                    restoreMainFocusNow();
                     if (reply != null) {
                         reply.writeInt(1);
                     }
                     log("收到退出事务");
                     shutdownSoon();
+                    return true;
+                }
+                case PrivilegedProtocol.CODE_RESTORE_MAIN_FOCUS: {
+                    data.enforceInterface(PrivilegedProtocol.DESCRIPTOR);
+                    boolean ok = restoreMainFocusNow();
+                    if (reply != null) {
+                        reply.writeInt(ok ? 1 : 0);
+                    }
+                    return true;
+                }
+                case PrivilegedProtocol.CODE_INSPECT_DISPLAY: {
+                    data.enforceInterface(PrivilegedProtocol.DESCRIPTOR);
+                    int displayId = data.readInt();
+                    String pkg = data.readString();
+                    int w = data.readInt();
+                    int h = data.readInt();
+                    int[] res = inspectDisplayNow(displayId, pkg, w, h);
+                    if (reply != null) {
+                        reply.writeInt(res[0]);
+                        reply.writeInt(res[1]);
+                        reply.writeInt(res[2]);
+                    }
                     return true;
                 }
                 default:
@@ -262,11 +315,53 @@ public final class PrivilegedProcess {
         }
     }
 
+    private static int[] inspectDisplayNow(int displayId, String pkg, int w, int h) {
+        DisplayInspector insp = displayInspector;
+        if (insp == null) {
+            synchronized (PrivilegedProcess.class) {
+                insp = displayInspector;
+                if (insp == null) {
+                    insp = new DisplayInspector();
+                    displayInspector = insp;
+                }
+            }
+        }
+        return insp.inspect(displayId, pkg, w, h);
+    }
+
+    private static void closeInspector() {
+        DisplayInspector insp = displayInspector;
+        displayInspector = null;
+        if (insp != null) {
+            insp.close();
+        }
+    }
+
+    private static void scheduleRestoreMainFocus() {
+        Handler h = mainHandler;
+        if (h != null) {
+            h.removeCallbacks(restoreFocusRunnable);
+            h.postDelayed(restoreFocusRunnable, RESTORE_FOCUS_DELAY_MS);
+        }
+    }
+
+    private static boolean restoreMainFocusNow() {
+        Handler h = mainHandler;
+        if (h != null) {
+            h.removeCallbacks(restoreFocusRunnable);
+        }
+        MainFocusRestorer r = focusRestorer;
+        return r != null && r.restoreIfNeeded();
+    }
+
     /** Binder 线程里不能直接 System.exit，转回主线程再退。 */
     private static void shutdownSoon() {
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
+        Handler h = mainHandler != null ? mainHandler : new Handler(Looper.getMainLooper());
+        h.post(new Runnable() {
             public void run() {
                 detachPreview();
+                closeInspector();
+                restoreMainFocusNow();
                 log("退出");
                 System.exit(0);
             }

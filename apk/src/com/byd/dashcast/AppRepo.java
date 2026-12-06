@@ -15,11 +15,13 @@ public final class AppRepo {
         public final String label;
         public final String packageName;
         public final String activityName;
+        public final boolean isSystem;
 
-        public Entry(String label, String packageName, String activityName) {
+        public Entry(String label, String packageName, String activityName, boolean isSystem) {
             this.label = label;
             this.packageName = packageName;
             this.activityName = activityName;
+            this.isSystem = isSystem;
         }
 
         @Override

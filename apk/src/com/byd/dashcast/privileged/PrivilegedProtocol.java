@@ -75,6 +75,17 @@ public final class PrivilegedProtocol {
      */
     public static final int CODE_ATTACH_CLIENT = 7;
 
+    /** 无参数，reply [int ok]。若焦点落在副屏（如 display 3），将其还给 display 0 最顶层可见任务。 */
+    public static final int CODE_RESTORE_MAIN_FOCUS = 8;
+
+    /** [int displayId, String packageName, int width, int height] -> reply [int state, int clickX, int clickY]。 */
+    public static final int CODE_INSPECT_DISPLAY = 9;
+
+    public static final int INSPECT_UNAVAILABLE = -1;
+    public static final int INSPECT_OTHER = 0;
+    public static final int INSPECT_HOME = 1;
+    public static final int INSPECT_TARGET = 2;
+
     // ---- 触摸 action（与 MotionEvent 的 ACTION_* 对齐，但显式定义避免两侧耦合到框架常量）----
 
     public static final int TOUCH_DOWN = 0;

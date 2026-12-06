@@ -21,15 +21,37 @@ $sdk = $env:ANDROID_HOME
 if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
 if (-not $sdk) { $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 $bt = Join-Path $sdk 'build-tools\35.0.0'
+if (-not (Test-Path $bt)) {
+    $btPick = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | Select-Object -First 1
+    if ($btPick) { $bt = $btPick.FullName }
+}
 $adb = Join-Path $sdk 'platform-tools\adb.exe'
 $androidJar = Join-Path $sdk 'platforms\android-32\android.jar'
-if (-not $env:JAVA_HOME) {
-    Write-Output 'JAVA_HOME 未设置，无法定位 javac / jar / keytool。'
+if (-not (Test-Path $androidJar)) {
+    $platPick = Get-ChildItem (Join-Path $sdk 'platforms') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | Select-Object -First 1
+    if ($platPick) { $androidJar = Join-Path $platPick.FullName 'android.jar' }
+}
+$javac = ''
+if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
+    $javac = Join-Path $env:JAVA_HOME 'bin\javac.exe'
+    $jar = Join-Path $env:JAVA_HOME 'bin\jar.exe'
+    $keytool = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
+} else {
+    $javacCmd = Get-Command javac.exe -ErrorAction SilentlyContinue
+    if ($javacCmd) {
+        $jdkBin = Split-Path -Parent $javacCmd.Source
+        $env:JAVA_HOME = Split-Path -Parent $jdkBin
+        $javac = Join-Path $jdkBin 'javac.exe'
+        $jar = Join-Path $jdkBin 'jar.exe'
+        $keytool = Join-Path $jdkBin 'keytool.exe'
+    }
+}
+if (-not $javac -or -not (Test-Path $javac)) {
+    Write-Output 'JAVA_HOME 未设置且 PATH 中找不到 javac.exe。'
     exit 1
 }
-$javac = Join-Path $env:JAVA_HOME 'bin\javac.exe'
-$jar = Join-Path $env:JAVA_HOME 'bin\jar.exe'
-$keytool = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $out = Join-Path $root 'out'

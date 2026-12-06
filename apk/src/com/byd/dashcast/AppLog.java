@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.TimeZone;
 
 /**
  * 关键日志的落盘通道。
@@ -36,6 +37,8 @@ public final class AppLog {
     private static final String FILE_NAME = "dashcast.log";
     private static final long MAX_BYTES = 256 * 1024L;
     private static final Object LOCK = new Object();
+    private static final SimpleDateFormat TIME_FMT =
+            new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US);
 
     private static File file;
     private static boolean writeFailedReported;
@@ -86,9 +89,10 @@ public final class AppLog {
         if (target == null) {
             return;
         }
-        String line = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date())
-                + " " + level + " " + tag + ": " + message + "\n";
         synchronized (LOCK) {
+            TIME_FMT.setTimeZone(TimeZone.getDefault());
+            String line = TIME_FMT.format(new Date())
+                    + " " + level + " " + tag + ": " + message + "\n";
             FileOutputStream out = null;
             try {
                 if (target.length() > MAX_BYTES) {

@@ -129,17 +129,29 @@ public final class DashboardEye {
         return Page.OTHER;
     }
 
+    private static final int BAND_X0 = 650;
+    private static final int BAND_X1 = 1400;
+    private static final int BAND_Y0 = 28;
+    private static final int BAND_Y1 = 62;
+
+    private static final int COVER_X0 = 290;
+    private static final int COVER_X1 = 645;
+    private static final int COVER_Y0 = 100;
+    private static final int COVER_Y1 = 455;
+
     /**
      * 首页顶部导航栏（推荐/发现/高音质/播客/我的/搜索）那一带的亮像素数，落在 y≈28..62、
      * x≈650..1400。播放页/歌词页那一带是空的（实测 0）。
      */
     private static int brightInBand(Bitmap frame) {
+        int w = BAND_X1 - BAND_X0;
+        int h = BAND_Y1 - BAND_Y0;
+        int[] pixels = new int[w * h];
+        frame.getPixels(pixels, 0, w, BAND_X0, BAND_Y0, w, h);
         int bright = 0;
-        for (int y = 28; y < 62; y++) {
-            for (int x = 650; x < 1400; x++) {
-                if (luma(frame.getPixel(x, y)) > 110) {
-                    bright++;
-                }
+        for (int pixel : pixels) {
+            if (luma(pixel) > 110) {
+                bright++;
             }
         }
         return bright;
@@ -153,10 +165,15 @@ public final class DashboardEye {
      * 而任何真画面（封面/地图）都有颜色。
      */
     private static int colorfulCover(Bitmap frame) {
+        int w = COVER_X1 - COVER_X0;
+        int h = COVER_Y1 - COVER_Y0;
+        int[] pixels = new int[w * h];
+        frame.getPixels(pixels, 0, w, COVER_X0, COVER_Y0, w, h);
         int colorful = 0;
-        for (int y = 100; y < 455; y += 2) {
-            for (int x = 290; x < 645; x += 2) {
-                int pixel = frame.getPixel(x, y);
+        for (int row = 0; row < h; row += 2) {
+            int rowOff = row * w;
+            for (int col = 0; col < w; col += 2) {
+                int pixel = pixels[rowOff + col];
                 int r = (pixel >> 16) & 0xFF;
                 int g = (pixel >> 8) & 0xFF;
                 int b = pixel & 0xFF;

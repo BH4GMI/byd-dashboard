@@ -129,14 +129,14 @@ public final class ShellChannel {
      */
     private final AdbClient[] previewAdb = new AdbClient[PREVIEW_CHANNELS];
 
-    private PrivateKey privateKey;
-    private RSAPublicKey publicKey;
+    private volatile PrivateKey privateKey;
+    private volatile RSAPublicKey publicKey;
 
     /**
      * 建连用的 Context。**必须留着**：连接在命令失败时会被丢弃，
      * 没有它就再也重连不回来，整条通道会一直空转到应用重启。
      */
-    private Context appContext;
+    private volatile Context appContext;
 
     private ShellChannel() {
         for (int i = 0; i < PREVIEW_CHANNELS; i++) {
@@ -554,7 +554,11 @@ public final class ShellChannel {
     }
 
     public String tap(int display, float x, float y) {
-        return run("input -d " + display + " tap " + Math.round(x) + " " + Math.round(y));
+        String out = run("input -d " + display + " tap " + Math.round(x) + " " + Math.round(y));
+        if (display != 0) {
+            restoreMainFocus();
+        }
+        return out;
     }
 
     /**
@@ -562,8 +566,24 @@ public final class ShellChannel {
      * 与 tap 不同，这条路能表达连续轨迹 —— 车机副屏 touch=NONE，所有输入都得注入。
      */
     public String touch(int display, String action, float x, float y) {
-        return run("input -d " + display + " motionevent " + action + " "
+        String out = run("input -d " + display + " motionevent " + action + " "
                 + Math.round(x) + " " + Math.round(y));
+        if (display != 0 && ("UP".equals(action) || "CANCEL".equals(action))) {
+            restoreMainFocus();
+        }
+        return out;
+    }
+
+    /** 按键。指定有效 display 时走 {@code -d}，避免打到主屏管理界面自己。 */
+    public String key(int display, int keyCode) {
+        if (display >= 0) {
+            String out = run("input -d " + display + " keyevent " + keyCode);
+            if (display != 0) {
+                restoreMainFocus();
+            }
+            return out;
+        }
+        return run("input keyevent " + keyCode);
     }
 
     /** 按键。key 事件由 focused window 接收，不需要 display。 */
@@ -584,8 +604,18 @@ public final class ShellChannel {
      * 尽力补全（受包可见性限制，补不到就显示包名）。
      */
     public List<AppEntry> apps() {
-        String out = runBig("cmd package query-activities --brief -a android.intent.action.MAIN");
         List<AppEntry> list = new ArrayList<AppEntry>();
+        java.util.Set<String> systemPackages = new java.util.HashSet<String>();
+        String sysOut = runBig("cmd package list packages -s");
+        if (sysOut != null) {
+            for (String raw : sysOut.split("\n")) {
+                String line = raw.trim();
+                if (line.startsWith("package:")) {
+                    systemPackages.add(line.substring("package:".length()).trim());
+                }
+            }
+        }
+        String out = runBig("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER");
         if (out == null) {
             return list;
         }
@@ -600,11 +630,11 @@ public final class ShellChannel {
             if (seen.containsKey(pkg)) {
                 continue;
             }
-            // 跳过系统界面本身，它们投到副屏没有意义
-            if (pkg.startsWith("com.android.") || pkg.equals("android")) {
+            if ("android".equals(pkg) || "com.byd.dashcast".equals(pkg)) {
                 continue;
             }
-            AppEntry e = new AppEntry(pkg, act);
+            boolean isSystem = systemPackages.contains(pkg) || pkg.startsWith("com.android.");
+            AppEntry e = new AppEntry(pkg, act, isSystem);
             seen.put(pkg, e);
             list.add(e);
         }
@@ -686,7 +716,66 @@ public final class ShellChannel {
         if (out == null) {
             return false;
         }
-        return taskDisplay(packageName) == display;
+        boolean placed = taskDisplay(packageName) == display;
+        if (placed && display != 0) {
+            restoreMainFocus();
+        }
+        return placed;
+    }
+
+    /**
+     * 若输入焦点停在非主屏（如副屏 display 3），将其还给主屏（display 0）顶层可见任务。
+     * 避免方向盘音量滚轮等全局按键在无焦点窗口（NO_WINDOW）的副屏上等待 5s 超时并触发 Key-ANR。
+     */
+    public boolean restoreMainFocus() {
+        String focusOut = run(
+                "dumpsys input 2>/dev/null | grep -m1 'FocusedDisplayId:'", 3000L);
+        if (focusOut == null) {
+            return false;
+        }
+        if (focusOut.contains("FocusedDisplayId: 0")) {
+            return true;
+        }
+        int tid = findTopVisibleTaskOnDisplay0();
+        if (tid < 0) {
+            return false;
+        }
+        String res = run("service call activity_task 19 i32 " + tid, 3000L);
+        if (res != null && !res.contains("Error") && !res.contains("Exception")) {
+            Log.i(TAG, "已将输入焦点还给主屏 taskId=" + tid + "（原：" + focusOut.trim() + "）");
+            return true;
+        }
+        return false;
+    }
+
+    private int findTopVisibleTaskOnDisplay0() {
+        String out = run("am stack list | grep -E 'displayId=|taskId='", 3000L);
+        if (out == null) {
+            return -1;
+        }
+        boolean inDisplay0 = false;
+        for (String raw : out.split("\n")) {
+            String line = raw.trim();
+            if (line.contains("displayId=")) {
+                inDisplay0 = line.contains("displayId=0 ") || line.endsWith("displayId=0");
+                continue;
+            }
+            if (!inDisplay0 || !line.startsWith("taskId=") || !line.contains("visible=true")) {
+                continue;
+            }
+            int colon = line.indexOf(':');
+            if (colon <= "taskId=".length()) {
+                continue;
+            }
+            try {
+                int tid = Integer.parseInt(line.substring("taskId=".length(), colon).trim());
+                if (tid > 0) {
+                    return tid;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return -1;
     }
 
     // ---- 启动记录（判断"这次启动是谁发起的"）--------------------------------
@@ -738,12 +827,14 @@ public final class ShellChannel {
     public static final class AppEntry {
         public final String packageName;
         public final String activityName;
+        public final boolean isSystem;
         /** 由界面侧尽力补全，补不到就是 null。 */
         public String label;
 
-        AppEntry(String packageName, String activityName) {
+        AppEntry(String packageName, String activityName, boolean isSystem) {
             this.packageName = packageName;
             this.activityName = activityName;
+            this.isSystem = isSystem;
         }
 
         public String display() {
