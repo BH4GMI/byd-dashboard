@@ -2,7 +2,12 @@
 
 [简体中文](README.md) · **English** · [Русский](README.ru.md)
 
-> **Safety & Disclaimer**: Please do **not** try or operate this for the first time while driving, and make sure it does not obstruct reading essential cluster information (speed, battery/range, gear, etc.). Provided "as is" for interoperability research only, with no warranty of any kind; see [Disclaimer](#disclaimer) at the end.
+> ## ⚠️ Driving Safety & Disclaimer
+>
+> - **Never try or operate while driving**: Complete installation, ADB authorization, app selection, and any testing while the vehicle is **parked in P**; do not interact with casting controls or stare at projected content while in motion.
+> - **Do not obstruct essential cluster information**: The instrument cluster displays safety-critical driving data (speed, gear, battery/range, ADAS status, and warning indicators). Always verify that the projected app does not obscure or distract from reading native vehicle information, and avoid running distracting/high-motion content on the cluster while driving.
+> - **Assess compatibility & risk yourself**: Casting and touch injection rely on local wireless ADB (`uid 2000 / shell`) and DiLink 5.0 secondary-display behavior, which may vary across vehicle models, firmware versions, and third-party apps.
+> - **Interoperability research only, provided "as is"**: Not affiliated with BYD Auto Industry Company Limited, with no warranty of any kind. You assume full responsibility for safe driving and vehicle operation; see [Disclaimer](#disclaimer) at the end.
 
 | NetEase Cloud Music Lyrics on Cluster | Fullscreen App on Cluster |
 | :---: | :---: |
