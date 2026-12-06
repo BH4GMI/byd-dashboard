@@ -238,6 +238,10 @@ public final class InjectClient {
         return shell.taskDisplay(packageName);
     }
 
+    public boolean isTopOnDisplay(String packageName, int displayId) {
+        return shell.isTopTaskOnDisplay(packageName, displayId);
+    }
+
     /**
      * 最近的 AMS activity 启动记录。
      *

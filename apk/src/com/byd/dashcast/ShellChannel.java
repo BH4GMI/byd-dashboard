@@ -691,6 +691,32 @@ public final class ShellChannel {
         return -1;
     }
 
+    /**
+     * 检查 {@code packageName} 是否正处于 {@code targetDisplay} 的栈顶（最前可见任务）。
+     * {@link #TASK_QUERY} 按从顶到底的顺序列出每块屏上的任务，因此目标屏下第一条活任务即栈顶。
+     */
+    public boolean isTopTaskOnDisplay(String packageName, int targetDisplay) {
+        String out = runBig(TASK_QUERY);
+        if (out == null) {
+            return false;
+        }
+        int display = -1;
+        for (String line : out.split("\n")) {
+            int d = parseDisplayHeader(line);
+            if (d >= 0) {
+                display = d;
+                continue;
+            }
+            if (display == targetDisplay) {
+                Matcher m = TASK_LINE.matcher(line);
+                if (m.find() && isLiveTask(line)) {
+                    return m.group(2).equals(packageName);
+                }
+            }
+        }
+        return false;
+    }
+
     /** 设备端先过滤再回传，避免把 12000 行 dumpsys 拉回来。 */
     private static final String TASK_QUERY =
             "dumpsys activity activities | grep -E 'Display #|Task\\{'";

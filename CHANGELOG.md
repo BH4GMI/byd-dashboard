@@ -26,9 +26,14 @@
 - **合并拼音 A-Z 应用列表并默认隐藏系统应用**（`AppRepo` / `CastActivity` / `panel_apps.xml`）：
   合并应用列表与字母索引，默认隐藏系统应用并移除冗余的回桌面按钮。
 - **全屏不透明车机引导页**（`GuideActivity` / `styles.xml`）。
+- **中俄英三语自动适配与俄语应用列表索引**（`values` / `values-zh` / `values-ru`、`CastActivity`、`GuideActivity`、`AdbBootstrap`）：
+  默认资源切换为英文（未知语言自动回落英语），新增简体中文与俄语资源并抽离全部硬编码界面文案；应用列表排序与侧边首字母索引栏（`AlphabeticIndex` + `Collator`）同步适配俄语西里尔字母（`А–Я`）、中文拼音与英文。
 - **构建脚本工具链自动发现**（`apk/build.ps1`）：自动定位 `build-tools`、`android.jar` 与 `PATH` 中的 JDK 工具。
 
 ### 修复
+
+- **同屏被压在底层时点击一键/列表无法切回前台**（`ShellChannel.isTopTaskOnDisplay` / `InjectClient` / `CastActivity`）：
+  当目标应用已在 `display 3` 但被别的应用压在栈底时，不再误判为"已在目标屏"而跳过拉起，改为通过 `launch` 将其提到前台。
 
 - **方向盘音量滚轮响应延迟**（`MainFocusRestorer`）：副屏注入后及时恢复主屏焦点，避免截获方向盘按键焦点。
 - **ADB 密钥持久化修复**（`AdbKeyStore` / `AdbClient`）：修复 524 字节 ADB 公钥格式与持久化，避免重启或重装后反复弹出调试授权框。

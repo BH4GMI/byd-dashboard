@@ -203,6 +203,7 @@ public final class CastActivity extends Activity {
     private boolean favoritesOnly;
     private boolean showSystemApps;
     private AlphabeticIndex.ImmutableIndex<Void> pinyinAlphaIndex;
+    private String alphaIndexLang;
     private boolean panelOpen;
     /**
      * 预览**画面已经真的在上屏**。触控板据此决定透明（看得见画面）还是盖上提示底色。
@@ -646,11 +647,10 @@ public final class CastActivity extends Activity {
                         }
                         // 无法读取账号或账号未返回稳定 ID 时，提供“本车通用模式”作为兜底选项。
                         new AlertDialog.Builder(CastActivity.this)
-                                .setTitle("首开自动账号绑定")
-                                .setMessage("未获取到有效 DiLink 账号（"
-                                        + (info.error != null ? info.error : "未登录或无账号 ID")
-                                        + "）。是否改为「本车通用模式」（每次开机首次打开本程序直接执行，不校验账号）？")
-                                .setPositiveButton("开启本车通用", new DialogInterface.OnClickListener() {
+                                .setTitle(R.string.auto_bind_title)
+                                .setMessage(getString(R.string.auto_bind_message,
+                                        info.error != null ? info.error : getString(R.string.auto_bind_no_id)))
+                                .setPositiveButton(R.string.auto_bind_positive, new DialogInterface.OnClickListener() {
                                     @Override
                                     public void onClick(DialogInterface dialog, int which) {
                                         autoCast.enableDeviceWide();
@@ -659,7 +659,7 @@ public final class CastActivity extends Activity {
                                         setStatus(getString(R.string.auto_on_device));
                                     }
                                 })
-                                .setNegativeButton("取消", new DialogInterface.OnClickListener() {
+                                .setNegativeButton(R.string.cancel, new DialogInterface.OnClickListener() {
                                     @Override
                                     public void onClick(DialogInterface dialog, int which) {
                                         applyAutoSwitch();
@@ -781,7 +781,10 @@ public final class CastActivity extends Activity {
                         + " 目标屏=" + display + " 当前屏位=" + at);
                 // 只有真的找到任务（屏位 >= 0）才走归位。找不到（-1）就必须去启动 ——
                 // 上一版把 -1 也当成"有任务"，结果该启动的时候搬了个空，脚本静默失败。
-                if (at >= 0) {
+                // 若目标任务已在目标屏上但被别的应用压在底下，同样走 launch 把它提到前台。
+                boolean buriedOnTarget = (at == display)
+                        && !injector.isTopOnDisplay(target.packageName, display);
+                if (at >= 0 && !buriedOnTarget) {
                     // 已经有任务：归位过去，不要再 am start。
                     // `am start-activity --display N` 在目标屏上没有该包的任务时会新建一条
                     // root task，结果同一个应用在两块屏上各跑一份、各有各的页面和动画
@@ -1132,7 +1135,7 @@ public final class CastActivity extends Activity {
             }
             shownApps.add(entry);
         }
-        final Collator collator = Collator.getInstance(Locale.SIMPLIFIED_CHINESE);
+        final Collator collator = Collator.getInstance(Locale.getDefault());
         Collections.sort(shownApps, new Comparator<AppRepo.Entry>() {
             @Override
             public int compare(AppRepo.Entry a, AppRepo.Entry b) {
@@ -1150,7 +1153,7 @@ public final class CastActivity extends Activity {
                     if ("#".equals(kb)) {
                         return -1;
                     }
-                    return ka.compareTo(kb);
+                    return collator.compare(ka, kb);
                 }
                 return collator.compare(a.label, b.label);
             }
@@ -1211,21 +1214,29 @@ public final class CastActivity extends Activity {
             return "#";
         }
         char first = Character.toUpperCase(label.charAt(0));
-        if (first >= 'A' && first <= 'Z') {
+        if ((first >= 'A' && first <= 'Z')
+                || (first >= '\u0410' && first <= '\u042F')
+                || first == '\u0401') {
             return String.valueOf(first);
         }
         try {
-            if (pinyinAlphaIndex == null) {
-                pinyinAlphaIndex = new AlphabeticIndex<Void>(Locale.SIMPLIFIED_CHINESE)
-                        .addLabels(Locale.ENGLISH)
-                        .buildImmutableIndex();
+            String lang = Locale.getDefault().getLanguage();
+            if (pinyinAlphaIndex == null || !lang.equals(alphaIndexLang)) {
+                Locale primary = "ru".equals(lang) ? new Locale("ru")
+                        : ("zh".equals(lang) ? Locale.SIMPLIFIED_CHINESE : Locale.ENGLISH);
+                AlphabeticIndex<Void> builder = new AlphabeticIndex<Void>(primary);
+                if (!Locale.ENGLISH.getLanguage().equals(primary.getLanguage())) {
+                    builder.addLabels(Locale.ENGLISH);
+                }
+                pinyinAlphaIndex = builder.buildImmutableIndex();
+                alphaIndexLang = lang;
             }
             int bucketIdx = pinyinAlphaIndex.getBucketIndex(label);
             if (bucketIdx >= 0) {
                 String bucket = pinyinAlphaIndex.getBucket(bucketIdx).getLabel();
                 if (bucket != null && bucket.length() == 1) {
                     char b = Character.toUpperCase(bucket.charAt(0));
-                    if (b >= 'A' && b <= 'Z') {
+                    if (Character.isLetter(b)) {
                         return String.valueOf(b);
                     }
                 }
@@ -1301,7 +1312,9 @@ public final class CastActivity extends Activity {
                 int at = injector.taskDisplay(entry.packageName);
                 AppLog.i(TAG, "列表投屏：" + entry.packageName
                         + " 目标屏=" + display + " 当前屏位=" + at);
-                if (at >= 0) {
+                boolean buriedOnTarget = (at == display)
+                        && !injector.isTopOnDisplay(entry.packageName, display);
+                if (at >= 0 && !buriedOnTarget) {
                     boolean moved = injector.ensureOnDisplay(entry.packageName, display,
                             TASK_SETTLE_TIMEOUT_MS);
                     finishLaunchOnUi(entry, display, moved,
@@ -1836,7 +1849,7 @@ public final class CastActivity extends Activity {
             text += " · " + getString(R.string.preview_fallback)
                     + (fallbackReason.isEmpty() ? "" : "（" + fallbackReason + "）");
         } else if (previewing) {
-            text += " · 预览中";
+            text += " · " + getString(R.string.status_previewing);
         }
         String guardPkg = CastGuardService.activePackage();
         String guardLabel = CastGuardService.activeLabel();
@@ -1844,7 +1857,7 @@ public final class CastActivity extends Activity {
             text += " · " + getString(R.string.guard_active_prefix)
                     + (guardLabel != null && !guardLabel.isEmpty() ? guardLabel : guardPkg);
         } else if (watchedPackage != null) {
-            text += " · 看门中";
+            text += " · " + getString(R.string.status_guarding);
         }
         if (!injector.isAttached()) {
             // 「正在拉起」和「拉起失败」是两种不同的用户可见状态，不能都糊成"未连接"：
@@ -1879,27 +1892,31 @@ public final class CastActivity extends Activity {
     }
 
     private void showDiagnosticDialog() {
-        final String baseTopology = "投屏槽位: display " + session.displayId()
-                + "（枚举=" + session.foundByName() + "）\n"
-                + "主投影屏: display " + session.projectionDisplayId() + "\n"
-                + "ADB 通道: " + (injector.isAttached() ? "已连接" : "未连接") + "\n"
-                + "预览模式: " + previewMode
-                + (fallbackReason.isEmpty() ? "" : "（" + fallbackReason + "）") + "\n"
-                + "后台守位: " + (CastGuardService.activePackage() == null
-                        ? "无" : CastGuardService.activeLabel() + " (" + CastGuardService.activePackage() + ")") + "\n"
-                + "落盘日志: " + (AppLog.path() == null ? "不可用" : AppLog.path());
+        String adbState = getString(injector.isAttached()
+                ? R.string.diag_connected : R.string.diag_disconnected);
+        String fb = fallbackReason.isEmpty() ? "" : " (" + fallbackReason + ")";
+        String guard = CastGuardService.activePackage() == null
+                ? getString(R.string.diag_none)
+                : CastGuardService.activeLabel() + " (" + CastGuardService.activePackage() + ")";
+        String logPath = AppLog.path() == null ? getString(R.string.diag_unavailable) : AppLog.path();
+        final String baseTopology = getString(R.string.diag_topology,
+                session.displayId(), String.valueOf(session.foundByName()),
+                session.projectionDisplayId(), adbState, String.valueOf(previewMode),
+                fb, guard, logPath);
         new Thread(new Runnable() {
             @Override
             public void run() {
-                String privStatus = (privileged != null && privileged.isReady()) ? "uid 2000 存活" : "未就绪";
-                String fp = "读取失败";
+                String privStatus = getString((privileged != null && privileged.isReady())
+                        ? R.string.diag_priv_alive : R.string.diag_priv_not_ready);
+                String fp = getString(R.string.diag_read_failed);
                 try {
                     fp = AdbKeyStore.loadOrCreate(CastActivity.this).fingerprint();
                 } catch (Throwable ignored) {
                 }
                 final String tail = readLogTail(AppLog.path(), 8);
-                final String fullMsg = baseTopology + "\n特权进程: " + privStatus + "\nADB 指纹: " + fp
-                        + (tail.isEmpty() ? "" : "\n\n最近日志:\n" + tail);
+                final String recent = tail.isEmpty() ? "" : getString(R.string.diag_recent_logs, tail);
+                final String fullMsg = baseTopology
+                        + getString(R.string.diag_full_extra, privStatus, fp, recent);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -1907,11 +1924,11 @@ public final class CastActivity extends Activity {
                             return;
                         }
                         AlertDialog.Builder b = new AlertDialog.Builder(CastActivity.this)
-                                .setTitle("车机本地诊断")
+                                .setTitle(R.string.diag_title)
                                 .setMessage(fullMsg)
-                                .setNegativeButton("关闭", null);
+                                .setNegativeButton(R.string.diag_close, null);
                         if (previewMode == PreviewMode.FALLBACK) {
-                            b.setPositiveButton("重试直通预览", new DialogInterface.OnClickListener() {
+                            b.setPositiveButton(R.string.diag_retry_preview, new DialogInterface.OnClickListener() {
                                 @Override
                                 public void onClick(DialogInterface dialog, int which) {
                                     stopPreviewIfRunning();
@@ -1919,7 +1936,7 @@ public final class CastActivity extends Activity {
                                 }
                             });
                         } else if (!injector.isAttached()) {
-                            b.setPositiveButton("去授权/重连", new DialogInterface.OnClickListener() {
+                            b.setPositiveButton(R.string.diag_open_guide, new DialogInterface.OnClickListener() {
                                 @Override
                                 public void onClick(DialogInterface dialog, int which) {
                                     openGuideOrRetry();

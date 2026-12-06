@@ -2,6 +2,7 @@ package com.byd.dashcast.adb;
 
 import android.content.Context;
 import android.util.Log;
+import com.byd.dashcast.R;
 
 /**
  * 「载入密钥 → 连 adbd → 拿到一条可用的 shell 通道」这条链的唯一入口，
@@ -62,7 +63,8 @@ public final class AdbBootstrap {
             keys = AdbKeyStore.loadOrCreate(context);
         } catch (Throwable t) {
             Log.e(TAG, "生成/读取密钥失败", t);
-            return new Result(AdbClient.State.FAILED, "生成密钥失败：" + t);
+            return new Result(AdbClient.State.FAILED,
+                    context.getString(R.string.adb_keygen_failed, String.valueOf(t)));
         }
         if (keys.freshlyCreated()) {
             Log.i(TAG, "已生成新的 ADB 身份，指纹 " + keys.fingerprint());
@@ -75,12 +77,12 @@ public final class AdbBootstrap {
                 requestAuthorization, state);
         if (adb == null) {
             AdbClient.State s = state[0] == null ? AdbClient.State.FAILED : state[0];
-            return new Result(s, describe(s));
+            return new Result(s, describe(context, s));
         }
         // 连接已可用。交给 ShellChannel 持有并复用；**不关闭**。
         com.byd.dashcast.ShellChannel.get().adopt(adb, keys.privateKey(), keys.publicKey());
         Log.i(TAG, "shell 通道就绪，指纹 " + keys.fingerprint());
-        return new Result(AdbClient.State.READY, "已获得 shell（uid 2000）");
+        return new Result(AdbClient.State.READY, context.getString(R.string.adb_shell_ready));
     }
 
     /** 只连不保持，且绝不触发授权框，用于快速探测授权状态。 */
@@ -89,34 +91,35 @@ public final class AdbBootstrap {
         try {
             keys = AdbKeyStore.loadOrCreate(context);
         } catch (Throwable t) {
-            return new Result(AdbClient.State.FAILED, "生成密钥失败：" + t);
+            return new Result(AdbClient.State.FAILED,
+                    context.getString(R.string.adb_keygen_failed, String.valueOf(t)));
         }
         AdbClient.State[] state = new AdbClient.State[1];
         AdbClient adb = AdbClient.connect(keys.privateKey(), keys.publicKey(), timeoutMs,
                 false, state);
         if (adb == null) {
             AdbClient.State s = state[0] == null ? AdbClient.State.FAILED : state[0];
-            return new Result(s, describe(s));
+            return new Result(s, describe(context, s));
         }
         adb.close();
-        return new Result(AdbClient.State.READY, "已完成 ADB 授权，指纹 " + keys.fingerprint());
+        return new Result(AdbClient.State.READY,
+                context.getString(R.string.adb_auth_done, keys.fingerprint()));
     }
 
-    /** 状态 → 面向用户的中文说明，带上可执行的下一步。 */
-    public static String describe(AdbClient.State state) {
+    /** 状态 → 面向用户的本地化说明，带上可执行的下一步。 */
+    public static String describe(Context context, AdbClient.State state) {
         if (state == null) {
-            return "未知失败";
+            return context.getString(R.string.adb_state_unknown);
         }
         switch (state) {
             case READY:
-                return "已获得 shell（uid 2000）";
+                return context.getString(R.string.adb_shell_ready);
             case NEED_AUTHORIZATION:
-                return "车机还没授权本应用：请在弹出的「允许 USB 调试吗」对话框上点「允许」";
+                return context.getString(R.string.adb_state_need_auth);
             case UNREACHABLE:
-                return "连不上 127.0.0.1:5555 —— 车机的无线 ADB 没有开启，"
-                        + "请在「开发者工具」里打开无线 ADB 开关";
+                return context.getString(R.string.adb_state_unreachable);
             default:
-                return "ADB 握手失败";
+                return context.getString(R.string.adb_state_handshake_failed);
         }
     }
 }

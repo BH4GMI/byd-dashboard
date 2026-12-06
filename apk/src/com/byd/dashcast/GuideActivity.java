@@ -78,7 +78,7 @@ public final class GuideActivity extends Activity {
     // ---- 快速通道 ----------------------------------------------------------
 
     private void probeFast() {
-        setStatus("正在检查车机授权…", "");
+        setStatus(getString(R.string.guide_probing), "");
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -125,22 +125,18 @@ public final class GuideActivity extends Activity {
     private void showGuideState(final AdbClient.State state) {
         switch (state) {
             case NEED_AUTHORIZATION:
-                setStatus("需要一次性车机授权", AdbBootstrap.describe(state)
-                        + "\n\n点「开始授权」后，车机会弹出「允许 USB 调试吗」：\n"
-                        + "1. 务必先勾选【一律允许使用这台计算机进行调试】\n"
-                        + "2. 再点【允许】（只点允许不勾选会导致下次重弹）\n"
-                        + "说明：超过 7 天未连接时车机系统会自动清理授权，届时重新授权即可。");
+                setStatus(getString(R.string.guide_need_auth_title),
+                        getString(R.string.guide_need_auth_detail, AdbBootstrap.describe(this, state)));
                 authorize.setEnabled(true);
                 break;
             case UNREACHABLE:
-                setStatus("车机无线 ADB 未开启", AdbBootstrap.describe(state)
-                        + "\n\n打开路径：车机上的「开发者工具 / 调试工具」里找到无线 ADB 开关并打开，"
-                        + "然后回到这里点「重试」。");
+                setStatus(getString(R.string.guide_unreachable_title),
+                        getString(R.string.guide_unreachable_detail, AdbBootstrap.describe(this, state)));
                 authorize.setEnabled(true);
                 break;
             default:
-                setStatus("连接失败", AdbBootstrap.describe(state)
-                        + "\n\n请确认车机无线 ADB 已开启后点「重试」。");
+                setStatus(getString(R.string.guide_failed_title),
+                        getString(R.string.guide_failed_detail, AdbBootstrap.describe(this, state)));
                 authorize.setEnabled(true);
                 break;
         }
@@ -161,8 +157,9 @@ public final class GuideActivity extends Activity {
                             }
                             if (detail != null) {
                                 String cur = detail.getText() == null ? "" : detail.getText().toString();
-                                if (!cur.contains("公钥指纹：")) {
-                                    detail.setText(cur + "\n\n本机 ADB 公钥指纹：" + fp);
+                                String fpLabel = getString(R.string.guide_fp_label);
+                                if (!cur.contains(fpLabel)) {
+                                    detail.setText(cur + "\n\n" + fpLabel + fp);
                                 }
                             }
                         }
@@ -176,9 +173,8 @@ public final class GuideActivity extends Activity {
     private void startAuthorize() {
         authorize.setEnabled(false);
         retry.setEnabled(false);
-        setStatus("正在请求授权…",
-                "请在车机屏幕上先勾选「一律允许使用这台计算机进行调试」，再点「允许」。"
-                        + "授权完成后本页会自动继续。");
+        setStatus(getString(R.string.guide_requesting_title),
+                getString(R.string.guide_requesting_detail));
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -194,10 +190,11 @@ public final class GuideActivity extends Activity {
                         authorize.setEnabled(true);
                         retry.setEnabled(true);
                         if (result.state == AdbClient.State.READY && result.isReady()) {
-                            setStatus("授权完成", result.message + "\n\n以后不再需要这一步。");
+                            setStatus(getString(R.string.guide_done_title),
+                                    getString(R.string.guide_done_detail, result.message));
                             goNext();
                         } else if (result.state == AdbClient.State.READY) {
-                            setStatus("已授权，但 ADB 通道未就绪", result.message);
+                            setStatus(getString(R.string.guide_not_ready_title), result.message);
                         } else {
                             showGuide(result);
                         }
@@ -217,7 +214,7 @@ public final class GuideActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("投屏授权");
+        title.setText(R.string.guide_title);
         title.setTextColor(Color.WHITE);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
@@ -251,7 +248,7 @@ public final class GuideActivity extends Activity {
         int btnPadH = dp(28);
         int btnPadV = dp(12);
         retry = new Button(this);
-        retry.setText("重试");
+        retry.setText(R.string.guide_retry);
         retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
         retry.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         retry.setOnClickListener(new View.OnClickListener() {
@@ -263,7 +260,7 @@ public final class GuideActivity extends Activity {
         buttons.addView(retry);
 
         authorize = new Button(this);
-        authorize.setText("开始授权");
+        authorize.setText(R.string.guide_authorize);
         authorize.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
         authorize.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
