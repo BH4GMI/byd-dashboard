@@ -2,26 +2,11 @@
 
 [简体中文](README.md) · **English** · [Русский](README.ru.md)
 
-> ## Real-device verification status
->
-> **4.3-user-intent has been run end-to-end on a real car (DiLink 5.0)**:
-> in-place update → the target app cold-starts onto display 3 → a picture appears on the instrument
-> cluster → the position guard holds.
->
-> - Before/after on the same car, the same target and the same kind of initial state:
->   `归位失败` ("failed to return to place") dropped from **22 times within 8 seconds to 0**,
->   `投屏完成` ("cast complete") landed on display 3, and the cluster's `screencap -d 2` went from
->   blank the whole time to a normal 256 KB picture.
-> - The `apk/dashcast.apk` built from this repository is **byte-for-byte identical** (same SHA-256) to
->   the one verified on the car — the package you download from Releases is exactly that file.
-> - Explicitly **not verified**: a clean install (rather than an in-place update), upgrading from
->   `1.0.0`, auto-start on boot, and **any car model or firmware other than this one car**.
-> - Please **do not** try it for the first time while driving; for anything that affects the instrument
->   cluster display, first make sure it does not interfere with reading the car's own information.
-> - This project is provided "as is", with no warranty of any kind; see the
->   [disclaimer](#disclaimer) at the end.
->
-> If you are willing to report your real-car result (success or failure), it is valuable to this project.
+> **Safety & Disclaimer**: Please do **not** try or operate this for the first time while driving, and make sure it does not obstruct reading essential cluster information (speed, battery/range, gear, etc.). Provided "as is" for interoperability research only, with no warranty of any kind; see [Disclaimer](#disclaimer) at the end.
+
+| NetEase Cloud Music Lyrics on Cluster | Fullscreen App on Cluster |
+| :---: | :---: |
+| ![NetEase Cloud Music Lyrics on Cluster](docs/images/demo-netease.jpg) | ![Fullscreen App on Cluster](docs/images/demo-arknights.jpg) |
 
 Without root, without flashing, without a PC — with nothing but **ADB permission**, the app on the head
 unit obtains `uid 2000 (shell)` for itself, and then uses that privilege to cast any app to the
