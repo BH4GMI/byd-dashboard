@@ -22,15 +22,6 @@ instrument-cluster display, inject touch events into it, and pin it there.
 > Not affiliated with BYD Auto Industry Company Limited; for interoperability research only.
 > The full licence text is in [`LICENSE`](LICENSE).
 > Current version **5.4** (`versionCode 122`). Version history: [`CHANGELOG.md`](CHANGELOG.md).
->
-> **The relationship between `main` and Releases (deliberate, not a missed sync)**
-> `main` keeps **the car-verified 4.3-user-intent** as the trusted baseline; versions that have not yet
-> been verified on a car are released from `beta/<version>` branches. So the current Latest release is
-> `v4.3-user-intent`, matching `main`.
->
-> - If you only want a **verified** version: take [`v4.3-user-intent`](https://github.com/BH4GMI/byd-dashboard/releases/tag/v4.3-user-intent) (= `main`).
-> - If you want to try the newest unverified version: take [`v5.3`](https://github.com/BH4GMI/byd-dashboard/releases/tag/v5.3) (`versionCode 121`, developed on `beta/5.3`), and read its verification-status note first.
->   (The `5.0` release and tag have been withdrawn; its content was folded into `5.1`.)
 
 ---
 
