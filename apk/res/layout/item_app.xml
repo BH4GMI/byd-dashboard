@@ -31,8 +31,21 @@
         android:layout_height="wrap_content"
         android:layout_weight="1"
         android:paddingBottom="20px"
-        android:paddingRight="28px"
+        android:paddingRight="12px"
         android:paddingTop="20px"
         android:textColor="#FFFFFFFF"
         android:textSize="20sp" />
+
+    <TextView
+        android:id="@+id/rowQuick"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:clickable="true"
+        android:focusable="false"
+        android:paddingBottom="16px"
+        android:paddingLeft="16px"
+        android:paddingRight="24px"
+        android:paddingTop="16px"
+        android:textColor="#99FFFFFF"
+        android:textSize="14sp" />
 </LinearLayout>

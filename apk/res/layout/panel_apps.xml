@@ -10,10 +10,11 @@
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/appPanel"
-    android:layout_width="1520px"
-    android:layout_height="660px"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
     android:layout_gravity="center"
-    android:background="#FF101418"
+    android:layout_margin="24dp"
+    android:background="#F0101418"
     android:orientation="vertical"
     android:visibility="gone">
 
@@ -41,31 +42,56 @@
             android:layout_marginLeft="16px"
             android:layout_weight="1"
             android:text="@string/tab_all" />
+
+        <Button
+            android:id="@+id/btnSystemApps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="16px"
+            android:text="@string/system_apps_off" />
     </LinearLayout>
 
-    <FrameLayout
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:orientation="horizontal">
 
-        <ListView
-            android:id="@+id/appList"
-            android:layout_width="match_parent"
+        <FrameLayout
+            android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:divider="#33FFFFFF"
-            android:dividerHeight="1px"
-            android:fastScrollEnabled="true"
-            android:scrollbars="vertical" />
+            android:layout_weight="1">
 
-        <TextView
-            android:id="@+id/emptyHint"
-            android:layout_width="match_parent"
+            <ListView
+                android:id="@+id/appList"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:divider="#33FFFFFF"
+                android:dividerHeight="1px"
+                android:fastScrollEnabled="true"
+                android:scrollbars="vertical" />
+
+            <TextView
+                android:id="@+id/emptyHint"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:padding="32px"
+                android:text="@string/empty_favorite"
+                android:textColor="#80FFFFFF"
+                android:textSize="20sp"
+                android:visibility="gone" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:id="@+id/alphaBar"
+            android:layout_width="40dp"
             android:layout_height="match_parent"
+            android:background="#800B0E11"
             android:gravity="center"
-            android:padding="32px"
-            android:text="@string/empty_favorite"
-            android:textColor="#80FFFFFF"
-            android:textSize="20sp"
+            android:orientation="vertical"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
             android:visibility="gone" />
-    </FrameLayout>
+    </LinearLayout>
 </LinearLayout>

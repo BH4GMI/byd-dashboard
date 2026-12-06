@@ -93,6 +93,8 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
+            android:ellipsize="end"
+            android:singleLine="true"
             android:text="@string/status_waiting"
             android:textColor="@android:color/white"
             android:textSize="16sp" />
@@ -125,10 +127,11 @@
             android:text="@string/back" />
 
         <Button
-            android:id="@+id/btnHome"
+            android:id="@+id/btnRelease"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/home" />
+            android:text="@string/release_cast"
+            android:visibility="gone" />
 
         <Button
             android:id="@+id/btnExit"

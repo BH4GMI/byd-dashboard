@@ -10,6 +10,7 @@ import android.text.method.ScrollingMovementMethod;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -17,6 +18,7 @@ import android.widget.TextView;
 
 import com.byd.dashcast.adb.AdbBootstrap;
 import com.byd.dashcast.adb.AdbClient;
+import com.byd.dashcast.adb.AdbKeyStore;
 
 /**
  * ADB 授权引导页。**只会在还没授权时出现一次**。
@@ -37,6 +39,8 @@ public final class GuideActivity extends Activity {
 
     /** 快速通道：已就绪时跳到这里。 */
     private static final String EXTRA_NEXT = "com.byd.dashcast.extra.NEXT_ACTIVITY";
+    /** 由调用方传入的已知失败状态名，避免引导页重复等待探测。 */
+    public static final String EXTRA_INITIAL_STATE = "com.byd.dashcast.extra.INITIAL_STATE";
 
     private static final long FAST_PROBE_MS = 3000L;
 
@@ -51,7 +55,24 @@ public final class GuideActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(buildUi());
+        String initState = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_INITIAL_STATE);
+        if (initState != null) {
+            try {
+                AdbClient.State s = AdbClient.State.valueOf(initState);
+                if (s != AdbClient.State.READY) {
+                    showGuideState(s);
+                    return;
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
         probeFast();
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     // ---- 快速通道 ----------------------------------------------------------
@@ -66,6 +87,9 @@ public final class GuideActivity extends Activity {
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
                         if (result.state == AdbClient.State.READY && result.isReady()) {
                             // 已就绪：不打扰用户，直接进目标界面。
                             goNext();
@@ -95,34 +119,66 @@ public final class GuideActivity extends Activity {
     // ---- 引导内容 ----------------------------------------------------------
 
     private void showGuide(AdbBootstrap.Result result) {
-        switch (result.state) {
+        showGuideState(result.state);
+    }
+
+    private void showGuideState(final AdbClient.State state) {
+        switch (state) {
             case NEED_AUTHORIZATION:
-                setStatus("需要一次性授权", AdbBootstrap.describe(result.state)
-                        + "\n\n本应用已生成自己的调试密钥（不会复用任何第三方凭据）。"
-                        + "点下面的按钮后，车机会弹出授权对话框，请点「允许」。"
-                        + "授权只做这一次，之后每次打开都直接投屏。");
+                setStatus("需要一次性车机授权", AdbBootstrap.describe(state)
+                        + "\n\n点「开始授权」后，车机会弹出「允许 USB 调试吗」：\n"
+                        + "1. 务必先勾选【一律允许使用这台计算机进行调试】\n"
+                        + "2. 再点【允许】（只点允许不勾选会导致下次重弹）\n"
+                        + "说明：超过 7 天未连接时车机系统会自动清理授权，届时重新授权即可。");
                 authorize.setEnabled(true);
                 break;
             case UNREACHABLE:
-                setStatus("车机无线 ADB 未开启", AdbBootstrap.describe(result.state)
+                setStatus("车机无线 ADB 未开启", AdbBootstrap.describe(state)
                         + "\n\n打开路径：车机上的「开发者工具 / 调试工具」里找到无线 ADB 开关并打开，"
                         + "然后回到这里点「重试」。");
                 authorize.setEnabled(true);
                 break;
             default:
-                setStatus("连接失败", AdbBootstrap.describe(result.state)
+                setStatus("连接失败", AdbBootstrap.describe(state)
                         + "\n\n请确认车机无线 ADB 已开启后点「重试」。");
                 authorize.setEnabled(true);
                 break;
         }
+        loadFingerprintAsync();
+    }
+
+    private void loadFingerprintAsync() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final String fp = AdbKeyStore.loadOrCreate(GuideActivity.this).fingerprint();
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            if (detail != null) {
+                                String cur = detail.getText() == null ? "" : detail.getText().toString();
+                                if (!cur.contains("公钥指纹：")) {
+                                    detail.setText(cur + "\n\n本机 ADB 公钥指纹：" + fp);
+                                }
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "dashcast-fp").start();
     }
 
     private void startAuthorize() {
         authorize.setEnabled(false);
         retry.setEnabled(false);
         setStatus("正在请求授权…",
-                "请在这台车机的屏幕上点「允许 USB 调试」。这个对话框由系统弹出，"
-                        + "本应用无法代按。授权完成后本页会自动继续。");
+                "请在车机屏幕上先勾选「一律允许使用这台计算机进行调试」，再点「允许」。"
+                        + "授权完成后本页会自动继续。");
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -132,13 +188,16 @@ public final class GuideActivity extends Activity {
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
                         authorize.setEnabled(true);
                         retry.setEnabled(true);
                         if (result.state == AdbClient.State.READY && result.isReady()) {
                             setStatus("授权完成", result.message + "\n\n以后不再需要这一步。");
                             goNext();
                         } else if (result.state == AdbClient.State.READY) {
-                            setStatus("已授权，但代理未起来", result.message);
+                            setStatus("已授权，但 ADB 通道未就绪", result.message);
                         } else {
                             showGuide(result);
                         }
@@ -154,36 +213,47 @@ public final class GuideActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#101418"));
-        int pad = dp(20);
+        int pad = dp(32);
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
         title.setText("投屏授权");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
         root.addView(title);
 
         status = new TextView(this);
         status.setTextColor(Color.parseColor("#FFD54F"));
-        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sp.topMargin = dp(12);
+        sp.topMargin = dp(16);
         root.addView(status, sp);
 
         detail = new TextView(this);
-        detail.setTextColor(Color.parseColor("#B0BEC5"));
-        detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        detail.setTextColor(Color.parseColor("#CFD8DC"));
+        detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        detail.setLineSpacing(0f, 1.35f);
         detail.setMovementMethod(new ScrollingMovementMethod());
-        root.addView(detail, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout.LayoutParams dtp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        dtp.topMargin = dp(14);
+        root.addView(detail, dtp);
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.END);
+        LinearLayout.LayoutParams bpRow = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bpRow.topMargin = dp(16);
 
+        int btnPadH = dp(28);
+        int btnPadV = dp(12);
         retry = new Button(this);
         retry.setText("重试");
+        retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        retry.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         retry.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -194,18 +264,26 @@ public final class GuideActivity extends Activity {
 
         authorize = new Button(this);
         authorize.setText("开始授权");
+        authorize.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        authorize.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ap.leftMargin = dp(16);
         authorize.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 startAuthorize();
             }
         });
-        buttons.addView(authorize);
+        buttons.addView(authorize, ap);
 
-        root.addView(buttons);
+        root.addView(buttons, bpRow);
 
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(root);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.parseColor("#101418"));
+        scroll.addView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return scroll;
     }
 

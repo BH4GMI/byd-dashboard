@@ -49,7 +49,7 @@ public final class BootReceiver extends BroadcastReceiver {
             @Override
             public void run() {
                 try {
-                    handle(app);
+                    handle(app, isRetry);
                 } finally {
                     pending.finish();
                 }
@@ -57,9 +57,9 @@ public final class BootReceiver extends BroadcastReceiver {
         }, "dashcast-boot").start();
     }
 
-    private void handle(Context context) {
+    private void handle(Context context, boolean isRetry) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int attempt = prefs.getInt(KEY_ATTEMPT, 0);
+        int attempt = isRetry ? prefs.getInt(KEY_ATTEMPT, 0) : 0;
 
         AdbBootstrap.Result result =
                 AdbBootstrap.provision(context, AdbBootstrap.TIMEOUT_BACKGROUND_MS, false);

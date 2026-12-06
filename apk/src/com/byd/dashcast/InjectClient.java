@@ -281,6 +281,9 @@ public final class InjectClient {
                     AppLog.i(TAG, "归位完成：" + packageName + " 已在 display " + displayId
                             + "（共搬回 " + moves + " 次）");
                 }
+                if (displayId != 0) {
+                    shell.restoreMainFocus();
+                }
                 return true;
             }
             last = cur;
@@ -455,7 +458,11 @@ public final class InjectClient {
     }
 
     public void key(int keyCode) {
-        shell.key(keyCode);
+        shell.key(inputDisplay(), keyCode);
+    }
+
+    public boolean restoreMainFocus() {
+        return shell.restoreMainFocus();
     }
 
     // ---- 应用清单 ----------------------------------------------------------
@@ -477,7 +484,7 @@ public final class InjectClient {
                 List<AppRepo.Entry> out = new ArrayList<AppRepo.Entry>(raw.size());
                 for (AppEntry e : raw) {
                     out.add(new AppRepo.Entry(labelOf(pm, e.packageName),
-                            e.packageName, e.activityName));
+                            e.packageName, e.activityName, e.isSystem));
                 }
                 Log.i(TAG, "代理下发可投屏应用 " + out.size() + " 个（shell 通道）");
                 callback.onApps(out);

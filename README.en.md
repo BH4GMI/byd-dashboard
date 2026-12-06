@@ -2,44 +2,26 @@
 
 [简体中文](README.md) · **English** · [Русский](README.ru.md)
 
-> ## Real-device verification status
+> ## ⚠️ Driving Safety & Disclaimer
 >
-> **4.3-user-intent has been run end-to-end on a real car (DiLink 5.0)**:
-> in-place update → the target app cold-starts onto display 3 → a picture appears on the instrument
-> cluster → the position guard holds.
->
-> - Before/after on the same car, the same target and the same kind of initial state:
->   `归位失败` ("failed to return to place") dropped from **22 times within 8 seconds to 0**,
->   `投屏完成` ("cast complete") landed on display 3, and the cluster's `screencap -d 2` went from
->   blank the whole time to a normal 256 KB picture.
-> - The `apk/dashcast.apk` built from this repository is **byte-for-byte identical** (same SHA-256) to
->   the one verified on the car — the package you download from Releases is exactly that file.
-> - Explicitly **not verified**: a clean install (rather than an in-place update), upgrading from
->   `1.0.0`, auto-start on boot, and **any car model or firmware other than this one car**.
-> - Please **do not** try it for the first time while driving; for anything that affects the instrument
->   cluster display, first make sure it does not interfere with reading the car's own information.
-> - This project is provided "as is", with no warranty of any kind; see the
->   [disclaimer](#disclaimer) at the end.
->
-> If you are willing to report your real-car result (success or failure), it is valuable to this project.
+> - **Never try or operate while driving**: Complete installation, ADB authorization, app selection, and any testing while the vehicle is **parked in P**; do not interact with casting controls or stare at projected content while in motion.
+> - **Do not obstruct essential cluster information**: The instrument cluster displays safety-critical driving data (speed, gear, battery/range, ADAS status, and warning indicators). Always verify that the projected app does not obscure or distract from reading native vehicle information, and avoid running distracting/high-motion content on the cluster while driving.
+> - **Assess compatibility & risk yourself**: Casting and touch injection rely on local wireless ADB (`uid 2000 / shell`) and DiLink 5.0 secondary-display behavior, which may vary across vehicle models, firmware versions, and third-party apps.
+> - **Interoperability research only, provided "as is"**: Not affiliated with BYD Auto Industry Company Limited, with no warranty of any kind. You assume full responsibility for safe driving and vehicle operation; see [Disclaimer](#disclaimer) at the end.
+
+| NetEase Cloud Music Lyrics on Cluster | Fullscreen App on Cluster |
+| :---: | :---: |
+| ![NetEase Cloud Music Lyrics on Cluster](docs/images/demo-netease.jpg) | ![Fullscreen App on Cluster](docs/images/demo-arknights.jpg) |
 
 Without root, without flashing, without a PC — with nothing but **ADB permission**, the app on the head
 unit obtains `uid 2000 (shell)` for itself, and then uses that privilege to cast any app to the
 instrument-cluster display, inject touch events into it, and pin it there.
 
 > Intended for a DiLink 5.0 head unit that you own and that has wireless ADB enabled.
+> **DiLink 5.0 only; DiLink 4 is not supported.**
 > Not affiliated with BYD Auto Industry Company Limited; for interoperability research only.
 > The full licence text is in [`LICENSE`](LICENSE).
-> Current version **4.3-user-intent** (`versionCode 115`). Version history: [`CHANGELOG.md`](CHANGELOG.md).
->
-> **The relationship between `main` and Releases (deliberate, not a missed sync)**
-> `main` keeps **the car-verified 4.3-user-intent** as the trusted baseline; versions that have not yet
-> been verified on a car are released from `beta/<version>` branches. So the current Latest release is
-> `v4.3-user-intent`, matching `main`.
->
-> - If you only want a **verified** version: take [`v4.3-user-intent`](https://github.com/BH4GMI/byd-dashboard/releases/tag/v4.3-user-intent) (= `main`).
-> - If you want to try the newest unverified version: take [`v5.3`](https://github.com/BH4GMI/byd-dashboard/releases/tag/v5.3) (`versionCode 121`, developed on `beta/5.3`), and read its verification-status note first.
->   (The `5.0` release and tag have been withdrawn; its content was folded into `5.1`.)
+> Current version **5.4** (`versionCode 122`). Version history: [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 

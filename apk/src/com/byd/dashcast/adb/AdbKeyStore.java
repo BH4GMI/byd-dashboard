@@ -244,14 +244,35 @@ public final class AdbKeyStore {
                 + "\n"
                 + Base64.encodeToString(pub.getEncoded(), Base64.NO_WRAP)
                 + "\n";
+        byte[] bytes = content.getBytes(UTF8);
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
         FileOutputStream out = null;
+        boolean ok = false;
         try {
-            out = new FileOutputStream(file);
-            out.write(content.getBytes(UTF8));
+            out = new FileOutputStream(tmp);
+            out.write(bytes);
             out.flush();
+            out.getFD().sync();
+            out.close();
+            out = null;
+            if (!tmp.renameTo(file)) {
+                if (file.exists()) {
+                    file.delete();
+                }
+                if (!tmp.renameTo(file)) {
+                    throw new IOException("无法将临时密钥文件重命名为 " + file);
+                }
+            }
+            ok = true;
         } finally {
             if (out != null) {
-                out.close();
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (!ok && tmp.exists()) {
+                tmp.delete();
             }
         }
     }
@@ -265,8 +286,10 @@ public final class AdbKeyStore {
      *   uint32 n0inv                 = -1 / n[0] mod 2^32
      *   uint8  n[nwords*4]           模数，小端
      *   uint32 rr[nwords]            = (2^(32*nwords))^2 mod n，小端
+     *   uint32 exponent              公钥指数，小端（通常为 65537）
      *
-     * 注意这里**不带指数**：adb 约定指数恒为 65537。
+     * 总长度固定 524 字节（RSA-2048）；缺最后 4 字节 exponent 会导致 adbd 加载
+     * /data/misc/adb/adb_keys 时 android_pubkey_decode 校验失败、每次重启都重弹授权。
      */
     static byte[] publicKeyBlob(RSAPublicKey key) {
         BigInteger n = key.getModulus();
@@ -286,11 +309,12 @@ public final class AdbKeyStore {
         BigInteger rr = r.multiply(r).mod(n);
         byte[] rrBytes = AdbClient.toLittleEndian(rr, bytes);
 
-        byte[] out = new byte[8 + bytes + bytes];
+        byte[] out = new byte[12 + bytes + bytes];
         putUInt32LE(out, 0, nwords);
         putUInt32LE(out, 4, n0inv.longValue());
         System.arraycopy(nBytes, 0, out, 8, bytes);
         System.arraycopy(rrBytes, 0, out, 8 + bytes, bytes);
+        putUInt32LE(out, 8 + bytes + bytes, key.getPublicExponent().longValue());
         return out;
     }
 

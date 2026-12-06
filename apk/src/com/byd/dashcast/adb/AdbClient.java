@@ -138,7 +138,7 @@ public final class AdbClient implements Closeable {
         Socket socket = new Socket();
         try {
             socket.connect(new InetSocketAddress(DEFAULT_HOST, DEFAULT_PORT), 5000);
-            socket.setSoTimeout((int) timeoutMs);
+            socket.setSoTimeout(clampTimeout(timeoutMs));
         } catch (Throwable t) {
             state[0] = State.UNREACHABLE;
             closeQuietly(socket);
@@ -309,7 +309,7 @@ public final class AdbClient implements Closeable {
      */
     private byte[] openStream(String service, String command, long timeoutMs,
             boolean stripStreamId) throws IOException {
-        socket.setSoTimeout((int) timeoutMs);
+        socket.setSoTimeout(clampTimeout(timeoutMs));
         int localId = nextLocalId();
         writeMsg(out, A_OPEN, localId, 0, (service + command + "\0").getBytes(UTF8));
 
@@ -506,6 +506,13 @@ public final class AdbClient implements Closeable {
         }
         out.write(bb.array());
         out.flush();
+    }
+
+    private static int clampTimeout(long timeoutMs) {
+        if (timeoutMs <= 0L) {
+            return 1;
+        }
+        return timeoutMs > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) timeoutMs;
     }
 
     private static void closeQuietly(Socket s) {

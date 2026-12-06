@@ -19,4 +19,9 @@
         <item name="android:backgroundDimAmount">0.0</item>
         <item name="android:windowContentOverlay">@null</item>
     </style>
+
+    <!-- 授权引导页专用：全屏不透明深色主题，避免 ScrollView 下方透出底层画面。 -->
+    <style name="GuideTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
 </resources>

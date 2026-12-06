@@ -15,6 +15,27 @@
 
 ---
 
+## 5.4 — versionCode 122（2026-12-07）
+
+### 新增与改进
+
+- **基于真实控件树的「一键网易云」**（`DisplayInspector` / `PrivilegedProtocol.CODE_INSPECT_DISPLAY` / `CastActivity`）：
+  在 uid 2000 特权进程内通过 `UiAutomation`（`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`）实时读取副屏窗口控件树，
+  识别网易云车载版 `vinyl-track-homepage` / `vinyl-track-vinyl` 节点状态并按控件实际坐标点击，加载未就绪时自动轮询等待，
+  不再依赖盲等延迟与固定坐标（特权通道未就绪时保留 `DashboardEye` + `quick_taps.xml` 兜底）。
+- **合并拼音 A-Z 应用列表并默认隐藏系统应用**（`AppRepo` / `CastActivity` / `panel_apps.xml`）：
+  合并应用列表与字母索引，默认隐藏系统应用并移除冗余的回桌面按钮。
+- **全屏不透明车机引导页**（`GuideActivity` / `styles.xml`）。
+- **构建脚本工具链自动发现**（`apk/build.ps1`）：自动定位 `build-tools`、`android.jar` 与 `PATH` 中的 JDK 工具。
+
+### 修复
+
+- **方向盘音量滚轮响应延迟**（`MainFocusRestorer`）：副屏注入后及时恢复主屏焦点，避免截获方向盘按键焦点。
+- **ADB 密钥持久化修复**（`AdbKeyStore` / `AdbClient`）：修复 524 字节 ADB 公钥格式与持久化，避免重启或重装后反复弹出调试授权框。
+- **并发与生命周期加固**（`PrivilegedProcess`、`PrivilegedClient`、`CastActivity`、`CastGuardService`、`ShellChannel`、`InjectClient`、`AutoCast`、`BootReceiver` 等）：修复静态审计发现的并发竞态与资源释放问题。
+
+---
+
 ## 4.3-user-intent — versionCode 115（2026-09-28）
 
 ### 修复

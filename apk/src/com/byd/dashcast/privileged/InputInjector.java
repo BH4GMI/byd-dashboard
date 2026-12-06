@@ -86,6 +86,7 @@ final class InputInjector {
             long now = SystemClock.uptimeMillis();
             // KeyEvent 不需要 recycle：它不是从对象池 obtain 出来的，直接 new。
             KeyEvent e = new KeyEvent(now, now, action, keyCode, 0);
+            e.setSource(InputDevice.SOURCE_KEYBOARD);
             setDisplayId.invoke(e, displayId);
             Object r = injectInputEvent.invoke(manager, e, INJECT_MODE_ASYNC);
             return Boolean.TRUE.equals(r);

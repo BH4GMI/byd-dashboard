@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 常驻特权进程（uid 2000）的客户端。
@@ -119,6 +120,7 @@ public final class PrivilegedClient {
     private volatile int targetDisplay = -1;
     private volatile boolean receiverRegistered;
     private volatile boolean starting;
+    private final AtomicLong startSeq = new AtomicLong();
     private volatile CountDownLatch readyLatch;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -189,13 +191,22 @@ public final class PrivilegedClient {
             listener.onReady();
             return;
         }
+        final long seq = startSeq.incrementAndGet();
         ioExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final String reason = doStart(displayId);
+                final String reason = doStart(displayId, seq);
+                if (startSeq.get() != seq) {
+                    // 已被 stop() 取消或被更新的 start() 覆盖：绝不回调 onFailed，
+                    // 避免快速 onPause → onResume 时旧任务把新预览误降级。
+                    return;
+                }
                 main.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (startSeq.get() != seq) {
+                            return;
+                        }
                         if (reason == null) {
                             listener.onReady();
                         } else {
@@ -208,7 +219,10 @@ public final class PrivilegedClient {
     }
 
     /** @return null 表示成功，否则是给用户看的原因。跑在后台线程。 */
-    private String doStart(int displayId) {
+    private String doStart(int displayId, long seq) {
+        if (startSeq.get() != seq) {
+            return "特权进程启动已取消";
+        }
         if (starting) {
             return "特权进程正在启动中";
         }
@@ -224,9 +238,15 @@ public final class PrivilegedClient {
 
             // 先清掉可能残留的旧实例：App 被系统杀掉时走不到 stop()，
             // 留着的旧进程会让新进程的广播和旧句柄混在一起。
-            shell.run("pkill -f " + PrivilegedProtocol.NICE_NAME + " 2>/dev/null");
+            shell.run("pkill -f '" + pkillPattern() + "' 2>/dev/null");
 
-            readyLatch = new CountDownLatch(1);
+            // 先建 latch 再校验 startSeq（与 stop() 里先改 startSeq 再 countDown 形成对称），
+            // 避免 stop() 在建 latch 之前执行 countDown() 导致下面白等 10 秒。
+            CountDownLatch latch = new CountDownLatch(1);
+            readyLatch = latch;
+            if (startSeq.get() != seq) {
+                return "特权进程启动已取消";
+            }
             targetDisplay = displayId;
 
             String cmd = "CLASSPATH=" + apk
@@ -238,11 +258,16 @@ public final class PrivilegedClient {
             if (out == null) {
                 return "下发启动命令失败（shell 通道已断）";
             }
+            if (startSeq.get() != seq) {
+                return "特权进程启动已取消";
+            }
 
-            CountDownLatch latch = readyLatch;
             if (!latch.await(READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                 return "特权进程 " + (READY_TIMEOUT_MS / 1000) + " 秒内未就绪。"
                         + tailLog();
+            }
+            if (startSeq.get() != seq || binder == null) {
+                return "特权进程启动已取消";
             }
             // 就绪之后立刻把本进程的 token 交过去，让对端挂上死亡通知。
             // 这一步不能省：进程被 force-stop / LMK 强杀时走不到 stop()，
@@ -268,6 +293,11 @@ public final class PrivilegedClient {
      * 上执行，既避开主线程网络限制，又保证它排在后续拉起之前。
      */
     public void stop() {
+        startSeq.incrementAndGet();
+        CountDownLatch latch = readyLatch;
+        if (latch != null) {
+            latch.countDown();
+        }
         IBinder b = binder;
         binder = null;
         targetDisplay = -1;
@@ -289,7 +319,7 @@ public final class PrivilegedClient {
         ioExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                shell.run("pkill -f " + PrivilegedProtocol.NICE_NAME + " 2>/dev/null");
+                shell.run("pkill -f '" + pkillPattern() + "' 2>/dev/null");
             }
         });
     }
@@ -445,6 +475,65 @@ public final class PrivilegedClient {
         }
     }
 
+    /** 请求特权进程把跑到副屏的输入焦点还给 display 0 顶层可见任务。 */
+    public boolean restoreMainFocus() {
+        IBinder b = binder;
+        if (b == null) {
+            return false;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegedProtocol.DESCRIPTOR);
+            b.transact(PrivilegedProtocol.CODE_RESTORE_MAIN_FOCUS, data, reply, 0);
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    public static final class InspectResult {
+        public final int state;
+        public final int clickX;
+        public final int clickY;
+
+        InspectResult(int state, int clickX, int clickY) {
+            this.state = state;
+            this.clickX = clickX;
+            this.clickY = clickY;
+        }
+    }
+
+    /** 通过特权进程的无障碍通道检测目标屏控件加载状态与入口控件坐标。 */
+    public InspectResult inspectDisplay(int displayId, String packageName, int width, int height) {
+        IBinder b = binder;
+        if (b == null || packageName == null) {
+            return new InspectResult(PrivilegedProtocol.INSPECT_UNAVAILABLE, 0, 0);
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegedProtocol.DESCRIPTOR);
+            data.writeInt(displayId);
+            data.writeString(packageName);
+            data.writeInt(width);
+            data.writeInt(height);
+            b.transact(PrivilegedProtocol.CODE_INSPECT_DISPLAY, data, reply, 0);
+            int state = reply.readInt();
+            int x = reply.readInt();
+            int y = reply.readInt();
+            return new InspectResult(state, x, y);
+        } catch (Throwable t) {
+            return new InspectResult(PrivilegedProtocol.INSPECT_UNAVAILABLE, 0, 0);
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
     /** 确认对端是 uid 2000 的活进程，而不是一个已经死掉的句柄。 */
     private boolean ping() {
         IBinder b = binder;
@@ -467,7 +556,13 @@ public final class PrivilegedClient {
 
     // ---- 辅助 --------------------------------------------------------------
 
-    private void ensureReceiver() {
+    /** 避免 `sh -c "pkill -f ..."` 匹配到包装 shell 自身的命令行。 */
+    private static String pkillPattern() {
+        String name = PrivilegedProtocol.NICE_NAME;
+        return "[" + name.charAt(0) + "]" + name.substring(1);
+    }
+
+    private synchronized void ensureReceiver() {
         if (receiverRegistered) {
             return;
         }
@@ -476,7 +571,7 @@ public final class PrivilegedClient {
         receiverRegistered = true;
     }
 
-    private void unregisterReceiver() {
+    private synchronized void unregisterReceiver() {
         if (!receiverRegistered) {
             return;
         }
