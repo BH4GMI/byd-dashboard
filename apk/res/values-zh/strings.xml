@@ -44,12 +44,9 @@
     <string name="auto_on_device">首开自动已开启（本车通用，不校验账号）</string>
     <string name="auto_off">首开自动已关闭</string>
     <string name="auto_need_account">无法识别当前登录账号，开关不可用</string>
-    <string name="auto_bind_failed">绑定失败：车机账号服务没有返回账号 ID</string>
     <string name="auto_running">首开自动：正在执行 </string>
-    <string name="auto_failed">首开自动失败：</string>
     <string name="auto_agent_offline">首开自动失败：ADB 通道未连接</string>
     <string name="releasing">正在收回投屏…</string>
-    <string name="released">已收回主屏：</string>
     <string name="guard_active_prefix">守位中：</string>
     <string name="guard_channel">投屏守位</string>
     <string name="guard_title">仪表屏正在显示：%1$s</string>
@@ -98,7 +95,6 @@
 
     <string name="adb_keygen_failed">生成密钥失败：%1$s</string>
     <string name="adb_shell_ready">已获得 shell（uid 2000）</string>
-    <string name="adb_auth_done">已完成 ADB 授权，指纹 %1$s</string>
     <string name="adb_state_unknown">未知失败</string>
     <string name="adb_state_need_auth">车机还没授权本应用：请在弹出的「允许 USB 调试吗」对话框上点「允许」</string>
     <string name="adb_state_unreachable">连不上 127.0.0.1:5555 —— 车机的无线 ADB 没有开启，请在「开发者工具」里打开无线 ADB 开关</string>

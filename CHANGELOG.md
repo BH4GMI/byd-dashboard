@@ -38,6 +38,7 @@
 - **方向盘音量滚轮响应延迟**（`MainFocusRestorer`）：副屏注入后及时恢复主屏焦点，避免截获方向盘按键焦点。
 - **ADB 密钥持久化修复**（`AdbKeyStore` / `AdbClient`）：修复 524 字节 ADB 公钥格式与持久化，避免重启或重装后反复弹出调试授权框。
 - **并发与生命周期加固**（`PrivilegedProcess`、`PrivilegedClient`、`CastActivity`、`CastGuardService`、`ShellChannel`、`InjectClient`、`AutoCast`、`BootReceiver` 等）：修复静态审计发现的并发竞态与资源释放问题。
+- **死代码清理与密钥写后回读校验**（`InjectClient`、`ShellChannel`、`CastActivity`、`AdbBootstrap`、`AutoCast`、`CastGuardService`、`AdbKeyStore`、三语 `strings.xml`）：移除已由 `CastGuardService` 取代的旧客户端看门链、`ShellChannel.inputDisplayFor` 缓存链及未用方法/字段/字符串；`AdbKeyStore.write()` 在 `renameTo` 后补充 `tryLoad()` 回读校验。
 
 ---
 

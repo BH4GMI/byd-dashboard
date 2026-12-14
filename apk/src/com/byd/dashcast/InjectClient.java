@@ -26,10 +26,9 @@ import java.util.List;
  * （实测：车机重启后 netease 分支先自启占住代理，母工程晚 18 分钟启动就再也连不上，
  * 界面永远停在"注入代理未连接"）。shell 命令没有这类状态，每条都有自己的返回。
  *
- * <h3>看门挪到了本端</h3>
- * 代理不在了，没人替我们巡检"任务是否被应用自己拽回主屏"，所以改由 {@link #ping()}
- * 承担：它在心跳里被周期调用，发现跑掉就用 {@code am display move-stack} 搬回。
- * 实测 {@code dumpsys} 在设备端过滤后只要 0.03s，每秒一次不构成负担。
+ * <h3>看门（屏位巡检）不在本类</h3>
+ * 早期看门跑在这里的心跳里，现已由 {@link CastGuardService} 持有：它脱离界面生命周期，
+ * 首开自动那条没有界面的链路也能守住屏位。
  *
  * <h3>2026-09-20 晚：它变成**降级路径**</h3>
  * "去代理"的前提错了 —— 有两条腿 shell 走不动：触摸（{@code input} 每个事件 fork 一个
@@ -44,25 +43,6 @@ import java.util.List;
 public final class InjectClient {
 
     private static final String TAG = "dashcast";
-
-    /**
-     * 看门状态。界面状态栏据此显示 —— 看门若静默失效，用户只会看到"投屏又跑回主屏了"
-     * 却不知道为什么。
-     */
-    public static final class WatchState {
-        public final boolean watching;
-        public final int moves;
-        public final String note;
-        /** 正在被看门的包名；空串表示没有。 */
-        public final String packageName;
-
-        WatchState(boolean watching, int moves, String note, String packageName) {
-            this.watching = watching;
-            this.moves = moves;
-            this.note = note == null ? "" : note;
-            this.packageName = packageName == null ? "" : packageName;
-        }
-    }
 
     /** 由调用方在后台线程上收结果；onResult 也在该后台线程上回调。 */
     public interface LaunchCallback {
@@ -92,144 +72,28 @@ public final class InjectClient {
     private final ShellChannel shell = ShellChannel.get();
     private final Context context;
 
-    private volatile WatchState lastWatch;
-
-    /**
-     * 看门窗口：只覆盖"启动之后应用可能自己跳走"的自适应期。
-     *
-     * <p>为什么必须**有界**：看门无法区分"应用自己跑掉"和"用户手动搬走"。
-     * 无限期看门的后果是用户在桌面上点该应用、从最近任务里拉它都会被 1 秒内搬回副屏，
-     * 表现为"按了回不到前台" —— 这是实测踩过的坑，也是看门最容易被误解成"补丁"的地方。
-     */
-    private static final long WATCH_WINDOW_MS = 20000L;
-
-    /** 窗口内又发生了一次搬回（说明应用还在乱跳）就顺延这么多。 */
-    private static final long WATCH_EXTEND_MS = 8000L;
-
-    /** 看门总时长硬上限：无论怎么顺延都不越过它。 */
-    private static final long WATCH_MAX_TOTAL_MS = 45000L;
-
-    // ---- 看门状态（本端维护，不再有代理回执）--------------------------------
-    private volatile String watchedPackage;
-    private volatile int watchedDisplay = -1;
-    private volatile int watchMoves;
-    private volatile String watchNote = "";
-    private volatile long watchStartedAt;
-    private volatile long watchDeadline;
-
-    /** 每条命令都要带 display，touch 这条老接口没有 display 参数，所以记住它。 */
-    private volatile int currentDisplay = -1;
-
     /**
      * 仪表盘**实际显示内容**的那块屏（主投影屏），由界面解析完 display 拓扑后告知。
      *
-     * <p>它是 {@link #inputDisplay()} 的兜底：连"窗口挂在哪块屏"都解析不出来时，
-     * 至少指仪表盘，而不是指必然全黑的投屏槽位。未告知时为 -1。
+     * <p>触控、按键、抓帧全部落在这一块：共享槽位 3/4 只是中转，内容由容器服务镜像到
+     * 主投影屏才看得见、输入窗口也注册在那里。未告知时为 -1。
      */
     private volatile int projectionDisplay = -1;
 
     /**
      * 告知主投影屏。界面在 {@code DashboardSession.resolve()} 之后调用。
-     *
-     * <p>值变了才清输入屏缓存：会话换了，上一个包"窗口挂在哪块屏"的结论不再成立；
-     * 没变就保持缓存，否则每次 resume 都要重新 dumpsys 一次。
      */
     public void setProjectionDisplay(int displayId) {
-        if (projectionDisplay == displayId) {
-            return;
-        }
         projectionDisplay = displayId;
-        shell.forgetInputDisplay();
     }
 
     public InjectClient(Context context) {
         this.context = context.getApplicationContext();
     }
 
-    public WatchState lastWatch() {
-        return lastWatch;
-    }
-
-    /** 通道是否可用。旧语义是"代理句柄是否在手"，现在是"shell 连接是否活着"。 */
+    /** 通道是否可用：shell 连接是否活着。 */
     public boolean isAttached() {
         return shell.isReady();
-    }
-
-    /**
-     * 心跳：顺带做一次看门巡检。
-     *
-     * <p>发现被看门的包已经不在目标屏上，就搬回去；**窗口一到就自动松开**，
-     * 把控制权还给用户。跑在调用线程上（界面侧的心跳线程），内部是一条
-     * {@code dumpsys}（设备端过滤后 ~50 行）+ 可能的 {@code move-stack}。
-     */
-    public WatchState ping() {
-        String pkg = watchedPackage;
-        if (pkg == null) {
-            lastWatch = new WatchState(false, watchMoves, watchNote, "");
-            return lastWatch;
-        }
-        long now = android.os.SystemClock.uptimeMillis();
-        if (now > watchDeadline || now - watchStartedAt > WATCH_MAX_TOTAL_MS) {
-            // 窗口结束：交还控制权。这一步不能省——它才是"用户能拿回前台"的保证。
-            AppLog.i(TAG, "看门窗口结束，松开 " + pkg + "（共搬回 " + watchMoves + " 次）");
-            watchedPackage = null;
-            watchedDisplay = -1;
-            watchNote = "看门已松开";
-            lastWatch = new WatchState(false, watchMoves, watchNote, "");
-            return lastWatch;
-        }
-        int cur = shell.taskDisplay(pkg);
-        if (cur >= 0 && cur != watchedDisplay) {
-            boolean ok = shell.moveToDisplay(pkg, watchedDisplay);
-            if (ok) {
-                watchMoves++;
-                // 还在乱跳 → 顺延，但绝不越过硬上限
-                watchDeadline = Math.min(now + WATCH_EXTEND_MS,
-                        watchStartedAt + WATCH_MAX_TOTAL_MS);
-                watchNote = "已搬回 " + watchMoves + " 次";
-                AppLog.i(TAG, "看门：把 " + pkg + " 从 display " + cur
-                        + " 搬回 display " + watchedDisplay + "（第 " + watchMoves + " 次）");
-            } else {
-                watchNote = "搬回失败";
-                AppLog.w(TAG, "看门：搬回 " + pkg + " 失败");
-            }
-        }
-        lastWatch = new WatchState(true, watchMoves, watchNote, pkg);
-        return lastWatch;
-    }
-
-    /** 记住当前目标屏。旧实现用它给代理设默认 display；现在每条命令自带 display。 */
-    public void setDisplay(int displayId) {
-        this.currentDisplay = displayId;
-    }
-
-    /**
-     * 开始看门：该包一旦离开 displayId 就搬回，**但有时间上限**。
-     *
-     * <p>重新 watch 另一个包会立即松开前一个（这是"投屏导航"等切换操作的正常路径）。
-     */
-    public void watch(String packageName, int displayId, boolean persistent) {
-        long now = android.os.SystemClock.uptimeMillis();
-        // 换了投屏对象就必须丢掉上一个包的输入屏缓存，否则触摸会打到旧应用上。
-        if (!packageName.equals(watchedPackage)) {
-            shell.forgetInputDisplay();
-        }
-        this.watchedPackage = packageName;
-        this.watchedDisplay = displayId;
-        this.watchMoves = 0;
-        this.watchNote = "";
-        this.watchStartedAt = now;
-        this.watchDeadline = now + WATCH_WINDOW_MS;
-        AppLog.i(TAG, "开始看门：" + packageName + " 必须留在 display " + displayId
-                + "（窗口 " + (WATCH_WINDOW_MS / 1000) + "s，persistent=" + persistent + "）");
-    }
-
-    public void unwatch() {
-        if (watchedPackage != null) {
-            AppLog.i(TAG, "停止看门：" + watchedPackage);
-        }
-        this.watchedPackage = null;
-        this.watchedDisplay = -1;
     }
 
     // ---- 任务 --------------------------------------------------------------
@@ -265,9 +129,9 @@ public final class InjectClient {
      * 而链路里只有"旁观屏位"没有"纠正屏位"，于是投屏静默失败：仪表槽 3/4 全程为空，
      * 用户在仪表屏上什么也看不到，应用侧也没有任何可见反馈。
      *
-     * <p>看门（{@link #watch} + {@link #ping()}）虽然会搬回，但它的生命周期挂在界面上
-     * （{@code onPause} 就松开），而首开自动那条链路**没有界面**。所以不变量必须由
-     * 发起投屏的那条线程自己持有，而不是借别人的生命周期。
+     * <p>{@link CastGuardService} 的巡检虽然会搬回，但它是异步的：发起投屏的调用方
+     * 需要一个"现在就确认落位"的同步结果。所以这条不变量由发起投屏的线程自己持有，
+     * 而不是只依赖后台巡检。
      *
      * <p>把"还没有任务"（{@code -1}）与"任务在别处"分开：前者只能等（应用还在冷启动），
      * 后者才值得搬 —— 对不存在的任务发 {@code move-stack} 只会白跑。
@@ -402,20 +266,9 @@ public final class InjectClient {
      * 注册到了 display 2**。往投屏屏注入会被 InputDispatcher 直接丢掉：
      * {@code "no touched foreground window in display 3"}。
      *
-     * <p>所以这里让 shell 从 {@code dumpsys input} 里读出窗口真实挂在哪个 display，
-     * 而不是拿投屏屏硬发。没在看门（没有已知包）时无法按包解析，就兜底到主投影屏
-     * —— 也就是仪表盘本身。
+     * <p>所以输入与抓帧一律指向主投影屏 —— 也就是仪表盘本身。
      */
     private int inputDisplay() {
-        String pkg = watchedPackage;
-        if (pkg != null) {
-            // 兜底传 -1 而不是 currentDisplay：这里必须区分"真解析出来了"与"没解析出来"，
-            // 解析不出来时绝不能顺手发到投屏槽位（那块屏上根本没有输入窗口）。
-            int resolved = shell.inputDisplayFor(pkg, -1);
-            if (resolved >= 0) {
-                return resolved;
-            }
-        }
         // **绝不回退到投屏槽位**：槽位是黑的，往它注入会被 InputDispatcher 丢掉，
         // 抓它只会得到全黑帧 —— 那正是"主屏上看不到仪表盘画面"的成因。
         return projectionDisplay;

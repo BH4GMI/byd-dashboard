@@ -85,27 +85,6 @@ public final class AdbBootstrap {
         return new Result(AdbClient.State.READY, context.getString(R.string.adb_shell_ready));
     }
 
-    /** 只连不保持，且绝不触发授权框，用于快速探测授权状态。 */
-    public static Result checkAuthorization(Context context, long timeoutMs) {
-        AdbKeyStore keys;
-        try {
-            keys = AdbKeyStore.loadOrCreate(context);
-        } catch (Throwable t) {
-            return new Result(AdbClient.State.FAILED,
-                    context.getString(R.string.adb_keygen_failed, String.valueOf(t)));
-        }
-        AdbClient.State[] state = new AdbClient.State[1];
-        AdbClient adb = AdbClient.connect(keys.privateKey(), keys.publicKey(), timeoutMs,
-                false, state);
-        if (adb == null) {
-            AdbClient.State s = state[0] == null ? AdbClient.State.FAILED : state[0];
-            return new Result(s, describe(context, s));
-        }
-        adb.close();
-        return new Result(AdbClient.State.READY,
-                context.getString(R.string.adb_auth_done, keys.fingerprint()));
-    }
-
     /** 状态 → 面向用户的本地化说明，带上可执行的下一步。 */
     public static String describe(Context context, AdbClient.State state) {
         if (state == null) {

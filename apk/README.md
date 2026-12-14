@@ -11,8 +11,8 @@
 
 | 包 | 跑在哪 | 做什么 |
 | --- | --- | --- |
-| `com.byd.dashcast` | 普通应用进程 | 界面、ADB 自举、应用列表、看门、预览与触控的转发 |
-| `com.byd.dashcast.privileged` | `app_process` 起的 `uid 2000` 进程 | 建屏接屏（`SurfaceControl`）、输入注入（`InputManager`） |
+| `com.byd.dashcast` | 普通应用进程 | 界面、ADB 自举、应用列表、后台守位（`CastGuardService`）、预览与触控转发 |
+| `com.byd.dashcast.privileged` | `app_process` 起的 `uid 2000` 进程 | 建屏接屏（`SurfaceControl`）、输入注入（`InputManager`）、控件树巡检（`UiAutomation`）、主屏焦点归还 |
 
 特权进程由 App 用 `CLASSPATH=<本 APK 路径>` 拉起，因此**不需要单独的 jar，也不需要往设备推文件**。
 两侧的 IPC 契约是 `privileged/PrivilegedProtocol.java` 里的一组事务号，改协议要同时改两边。
@@ -35,4 +35,4 @@
 - `resources.arsc` 在 APK 里必须是 **STORED（method 0）**，否则 API 30+ 装不上。
   .NET 的 `CompressionLevel.NoCompression` 仍会产出 deflate，所以这一步用 `aapt add` 而不是重新压 zip。
   构建脚本会在收尾时校验，被重新压缩就直接失败退出。
-- `classes.dex` 由 `aapt add` **追加**进已经 `zipalign` 过的包，不能重新打包。
+- `classes.dex` 由 `aapt add` **追加**进 `aapt2 link` 产出的 `base.apk`，之后再做 `zipalign` 与 `apksigner`，不能重新打包。

@@ -44,12 +44,9 @@
     <string name="auto_on_device">Auto-on-boot enabled (device-wide, no account check)</string>
     <string name="auto_off">Auto-on-boot disabled</string>
     <string name="auto_need_account">Cannot identify signed-in account; switch unavailable</string>
-    <string name="auto_bind_failed">Bind failed: head-unit account service returned no ID</string>
     <string name="auto_running">Auto-on-boot: running </string>
-    <string name="auto_failed">Auto-on-boot failed: </string>
     <string name="auto_agent_offline">Auto-on-boot failed: ADB offline</string>
     <string name="releasing">Returning cast to main screen…</string>
-    <string name="released">Returned to main screen: </string>
     <string name="guard_active_prefix">Guarding: </string>
     <string name="guard_channel">Cast Guard</string>
     <string name="guard_title">Cluster showing: %1$s</string>
@@ -98,7 +95,6 @@
 
     <string name="adb_keygen_failed">Key generation failed: %1$s</string>
     <string name="adb_shell_ready">Shell obtained (uid 2000)</string>
-    <string name="adb_auth_done">ADB authorized, fingerprint %1$s</string>
     <string name="adb_state_unknown">Unknown failure</string>
     <string name="adb_state_need_auth">Head unit has not authorized this app yet: tap "Allow" on the "Allow USB debugging?" dialog</string>
     <string name="adb_state_unreachable">Cannot reach 127.0.0.1:5555 — Wireless ADB is off; enable it in Developer Options</string>

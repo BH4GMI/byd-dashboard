@@ -2,7 +2,6 @@ package com.byd.dashcast;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -37,7 +36,6 @@ import android.widget.Toast;
 
 import com.byd.dashcast.adb.AdbBootstrap;
 import com.byd.dashcast.privileged.PrivilegedProtocol;
-import com.byd.dashcast.adb.AdbClient;
 import com.byd.dashcast.adb.AdbKeyStore;
 
 import java.io.BufferedReader;
@@ -232,17 +230,14 @@ public final class CastActivity extends Activity {
     private long downTime;
 
     /**
-     * 正在被看门的包名；null 表示不看门。看门的作用是：应用自己发起的启动不带 display，
-     * 会让整条 root task 被系统挪回主屏（实测在 B 站里点视频卡就会发生），代理负责搬回。
+     * 正在被投屏的包名；null 表示没有。屏位不变量由 {@link CastGuardService} 持有，
+     * 这里仅供界面显示状态与决定「收回」按钮是否可见。
      */
     private volatile String watchedPackage;
-    /** 代理回执的最新看门状态（含搬回次数），由心跳带回。 */
-    private InjectClient.WatchState watchState;
 
     /**
-     * 心跳必须跑在**独立线程**上：ping() 会顺着 ADB socket 跑 dumpsys / move-stack，
+     * 心跳必须跑在**独立线程**上：它要顺着 ADB socket 跑 dumpsys / 存活检查，
      * 在主线程上做网络 IO 会直接抛 NetworkOnMainThreadException（实测踩过）。
-     * 旧架构走 Binder 调用不涉及网络，所以那时放主线程没事——换成 shell 通道后必须搬走。
      * 只有回写状态栏那一步需要切回主线程。
      */
     private HandlerThread heartbeatThread;
@@ -565,18 +560,13 @@ public final class CastActivity extends Activity {
     private void onChannelReady() {
         if (autoMode) {
             // 首开自动：通道一通就立刻跑脚本。不建界面，也就没有预览与触控板。
-            if (session.isActive()) {
-                injector.setDisplay(session.displayId());
-            }
             runAutoCast();
             return;
         }
         if (session.isActive()) {
-            injector.setDisplay(session.displayId());
             requestApps();
             startPreviewIfReady();
         }
-        adoptAgentWatch();
         refreshStatus();
     }
 
@@ -682,17 +672,16 @@ public final class CastActivity extends Activity {
     }
 
     /**
-     * 送到目标页之后还要不要留着看门。
+     * 送到目标页之后还要不要启动守位（`CastGuardService`）。
      *
      * **母工程留 `true`**：用户接下来要继续用那个应用（B 站里点一张视频卡会让它自己发
      * 不带 display 的启动，整条 root task 被挪回主屏），需要看门把它拽回来。
      *
      * **网易云分支取 `false`**（见该分支的 `apk/fork/CastActivity.overrides.txt`）：
      * 那条链路的目标就是"送到歌词播放页"，送到即结束。
-     * 留着看门会把网易云钉死在仪表屏上——用户在桌面上点它、从最近任务拉它都没用，
-     * 一秒内被搬走，表现为"按了回不到前台"。看门自己虽然有硬上限（首次窗口 20 s、
-     * 每搬回一次延长 8 s、总计不超过 45 s），但用户反复点会一次次把窗口续上
-     * （{@code InjectClient} 的 {@code watchDeadline}），所以不能指望它替我们收场。
+     * 留着守位会把网易云钉死在仪表屏上——用户在桌面上点它、从最近任务拉它都没用，
+     * 一秒内被搬走，表现为"按了回不到前台"。守位现在由 {@link CastGuardService}
+     * 的 2 s 巡检持续执行，没有时间窗口会自动过期，所以这里开关它才是唯一的收场手段。
      * 既然链路已经结束，就别让兜底去承担这件事。
      */
     protected boolean keepWatchAfterTarget() {
@@ -762,10 +751,7 @@ public final class CastActivity extends Activity {
             return;
         }
         final int display = session.displayId();
-        // TOUCH 不带 display，代理用的是它自己 SET_DISPLAY 记下的那块屏。
-        injector.setDisplay(display);
         watchedPackage = target.packageName;
-        watchState = null;
 
         setStatus(getString(background ? R.string.auto_running : R.string.quick_running)
                 + target.label);
@@ -1081,22 +1067,6 @@ public final class CastActivity extends Activity {
         worker.start();
     }
 
-    /**
-     * 认领代理侧残留的看门。首开自动会留下一个持久看门，之后用户打开界面时
-     * 本实例并不知道它在看谁；不认领的话「退出管理」撤不掉它。
-     */
-    private void adoptAgentWatch() {
-        if (watchedPackage != null) {
-            return;
-        }
-        InjectClient.WatchState state = injector.lastWatch();
-        if (state != null && state.watching && state.packageName.length() > 0) {
-            watchedPackage = state.packageName;
-            watchState = state;
-            Log.i(TAG, "认领代理侧看门：" + state.packageName);
-        }
-    }
-
     private void toast(String text) {
         Toast.makeText(this, text, Toast.LENGTH_LONG).show();
     }
@@ -1222,7 +1192,7 @@ public final class CastActivity extends Activity {
         try {
             String lang = Locale.getDefault().getLanguage();
             if (pinyinAlphaIndex == null || !lang.equals(alphaIndexLang)) {
-                Locale primary = "ru".equals(lang) ? new Locale("ru")
+                Locale primary = "ru".equals(lang) ? Locale.forLanguageTag("ru")
                         : ("zh".equals(lang) ? Locale.SIMPLIFIED_CHINESE : Locale.ENGLISH);
                 AlphabeticIndex<Void> builder = new AlphabeticIndex<Void>(primary);
                 if (!Locale.ENGLISH.getLanguage().equals(primary.getLanguage())) {
@@ -1356,7 +1326,6 @@ public final class CastActivity extends Activity {
                         : getString(R.string.cast_failed) + message);
                 if (success) {
                     watchedPackage = entry.packageName;
-                    watchState = null;
                     CastGuardService.start(CastActivity.this, entry.packageName,
                             display, entry.label);
                     updateReleaseButton();
@@ -1830,8 +1799,6 @@ public final class CastActivity extends Activity {
         }
         AppLog.i(TAG, "界面撤销看门：" + watchedPackage + "（此后没有人再把它搬回投屏槽）");
         watchedPackage = null;
-        watchState = null;
-        injector.unwatch();
     }
 
     /** 状态行是唯一的用户可见反馈，任何一处变化都要走这里。 */
@@ -1879,7 +1846,6 @@ public final class CastActivity extends Activity {
     private void releaseActiveCast() {
         castSeq.incrementAndGet();
         watchedPackage = null;
-        watchState = null;
         CastGuardService.release(this);
         updateReleaseButton();
         setStatus(getString(R.string.releasing));

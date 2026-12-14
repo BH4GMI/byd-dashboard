@@ -402,7 +402,7 @@ public final class ShellChannel {
      * <p>为什么要抓**镜像屏**而不是投屏屏：共享屏（display 3/4）只是中转，
      * {@code screencap -d 3} 拿到的是全黑（实测非黑像素 0%），而内容其实在
      * 主虚拟屏 display 2 上（同一时刻 97.5% 非黑）。判页要判的是应用画面，
-     * 所以调用方应当传 {@link #inputDisplayFor} 解析出的那个 display。
+     * 所以调用方应当传主投影屏（仪表盘实际显示内容的那一块）。
      *
      * <p>为什么走 {@code exec:} 而不是 {@code shell:}：**这条 shell 通道拿不回完整的
      * 二进制**。{@code screencap -p} 的 PNG 只回来 6 个字节（正好是魔数
@@ -479,79 +479,6 @@ public final class ShellChannel {
     }
 
     // ---- 输入注入 ----------------------------------------------------------
-
-    // 输入屏解析缓存：同一个包的输入窗口在一次投屏会话里不会变，
-    // 而解析要跑一条 dumpsys（实测 ~105ms），绝不能每条触摸都查。
-    private volatile String inputDisplayPkg;
-    private volatile int inputDisplayValue = -1;
-
-    /**
-     * 找出某个包**当前真正接受输入**的 display。
-     *
-     * <p>为什么不能直接把投屏目标屏当输入屏：共享屏（display 3/4）只是"中转"。
-     * 容器服务 {@code AutoSharedDisplay} 的做法是
-     * {@code createVirtualDisplay("shared_...", w, h, 320, new Surface(容器层), 11)}
-     * 再用 {@code IWindowManager.mirrorDisplay(0 - displayId, ...)} 把内容镜像回主虚拟屏
-     * （display 2）。**输入窗口跟着镜像一起注册到了 display 2**，于是往投屏屏注入
-     * 会被 InputDispatcher 直接丢掉：
-     *
-     * <pre>Dropping event because there is no touched foreground window in display 3
-     * or gesture monitor to receive it.</pre>
-     *
-     * <p>所以这里从 {@code dumpsys input} 里读窗口真正挂在哪个 display 上，而不是猜。
-     * 查不到就回退到投屏屏（至少语义明确，不会静默发到错的地方）。
-     */
-    public int inputDisplayFor(String pkg, int fallback) {
-        if (pkg == null || pkg.isEmpty()) {
-            return fallback;
-        }
-        if (pkg.equals(inputDisplayPkg) && inputDisplayValue >= 0) {
-            return inputDisplayValue;
-        }
-        int found = queryInputDisplay(pkg);
-        if (found >= 0) {
-            inputDisplayPkg = pkg;
-            inputDisplayValue = found;
-            Log.i(TAG, "输入屏解析：" + pkg + " 的输入窗口在 display " + found
-                    + "（投屏目标 display " + fallback + "）");
-            return found;
-        }
-        return fallback;
-    }
-
-    /** 投屏会话变了要清掉缓存，否则会拿着上一个包的输入屏去注入。 */
-    public void forgetInputDisplay() {
-        inputDisplayPkg = null;
-        inputDisplayValue = -1;
-    }
-
-    private int queryInputDisplay(String pkg) {
-        // 设备端过滤到一行再回传：整个 dumpsys input 有几十 KB，拉回来解析既慢又占内存。
-        String cmd = "dumpsys input | grep 'applicationInfo.name=ActivityRecord{.*" + pkg
-                + "' | head -1 | sed 's/.*displayId=\\([0-9]*\\).*/\\1/'";
-        try {
-            String out = run(cmd, 5000);
-            Log.i(TAG, "输入屏查询 [" + pkg + "] 原始输出：["
-                    + (out == null ? "null" : out.trim()) + "]");
-            if (out == null) {
-                return -1;
-            }
-            for (String line : out.split("\n")) {
-                String s = line.trim();
-                if (s.isEmpty()) {
-                    continue;
-                }
-                try {
-                    return Integer.parseInt(s);
-                } catch (NumberFormatException ignored) {
-                    // 不是数字（grep 无匹配时可能是空或错误文本），继续看下一行。
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "查询输入屏失败：" + pkg, e);
-        }
-        return -1;
-    }
 
     public String tap(int display, float x, float y) {
         String out = run("input -d " + display + " tap " + Math.round(x) + " " + Math.round(y));

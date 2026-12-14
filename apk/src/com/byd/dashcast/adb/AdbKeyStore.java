@@ -200,7 +200,8 @@ public final class AdbKeyStore {
         }
     }
 
-    private static AdbKeyStore tryLoad(File file) {        FileInputStream in = null;
+    private static AdbKeyStore tryLoad(File file) {
+        FileInputStream in = null;
         try {
             in = new FileInputStream(file);
             byte[] raw = new byte[(int) file.length()];
@@ -262,6 +263,11 @@ public final class AdbKeyStore {
                 if (!tmp.renameTo(file)) {
                     throw new IOException("无法将临时密钥文件重命名为 " + file);
                 }
+            }
+            // 回读校验：renameTo 成功不等于内容可读。车机掉电后文件可能"长度正确、内容全 0"，
+            // 不校验的话下次启动会把它当损坏密钥删掉重建，用户再看到一次授权框。
+            if (tryLoad(file) == null) {
+                throw new IOException("写入后回读校验失败：" + file);
             }
             ok = true;
         } finally {

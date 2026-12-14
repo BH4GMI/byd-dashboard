@@ -162,10 +162,6 @@ debugging?"). There is one step you have to get right:
 
 ## Known limitations
 
-- **Writing the ADB identity file is not durable.** `AdbKeyStore.write()` overwrites in place: no
-  `fsync`, no temp file plus atomic replace, no read-back verification. After a power loss the file can
-  come back as "correct length, all zeros", be judged corrupt, be deleted and recreated, and the user
-  sees the authorisation dialog once more. This is a known root cause, not fixed yet.
 - **The preview frame-rate ceiling is decided by the app being cast.** Measured while dragging on a
   navigation map, that display itself produced only about 7.3 fps; the preview is a faithful mirror and
   the path imposes no ceiling of its own. With the preview switched off, the same drag produced slightly

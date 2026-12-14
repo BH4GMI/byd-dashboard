@@ -80,6 +80,7 @@ apk/                              车机端应用（唯一交付物）
   src/com/byd/dashcast/
     CastActivity.java             主界面 + 预览三态状态机 + 触控转发 + 投屏链路（闭环归位）
     CastGuardService.java         守位前台服务：投屏成立后持有屏位不变量，界面退出也继续（含「收回投屏」通知）
+    ActivityStartLog.java         AMS 启动日志解析：区分应用自跳与用户点桌面图标
     AppLog.java                   关键日志落盘（车机日志策略会丢弃第三方应用的 Log.*）
     GuideActivity.java            ADB 授权引导（兼"快速通道"）
     DashboardSession.java         仪表屏定位（投屏槽位 + 主投影屏两个 id）
@@ -99,6 +100,8 @@ apk/                              车机端应用（唯一交付物）
       PrivilegedProcess.java      IPC 服务端：main + Channel.onTransact + 生命周期
       PreviewDisplay.java         SurfaceControl 反射封装：attach / detach
       InputInjector.java          InputManager.injectInputEvent 反射封装
+      DisplayInspector.java       UiAutomation 副屏控件树巡检（一键网易云精准识别与点击）
+      MainFocusRestorer.java      副屏投屏/注入后归还主屏焦点（避免抢占方向盘按键）
       PrivilegedProtocol.java     两侧共享的通道契约（常量、事务号）
   res/                            布局、字符串、一键落点表、主题
   AndroidManifest.xml             包名 / 版本 / 权限 / <queries> / 组件
@@ -165,7 +168,11 @@ README.md / CHANGELOG.md / LICENSE / .editorconfig / .gitattributes / .gitignore
 | +4 | `CODE_TOUCH` | `int action`、`float x`、`float y`、`long downTime`、`long eventTime` | `int ok` | **oneway**（`:374-394`） | `:181-194` |
 | +5 | `CODE_KEY` | `int keyCode`、`int action` | `int ok` | **oneway**（`:429-446`） | `:195-205` |
 | +6 | `CODE_SHUTDOWN` | — | `int ok`（调用方不看） | 同步（`:270-295`） | `:217-225` |
-| +7 | `CODE_ATTACH_CLIENT` | `IBinder clientToken`（`writeStrongBinder`） | `int ok` | 同步（`:305-324`） | `:206-216` |
+| +7 | `CODE_ATTACH_CLIENT` | `IBinder clientToken`（`writeStrongBinder`） | `int ok` | 同步 | 服务端 `linkToDeath` |
+| +8 | `CODE_RESTORE_MAIN_FOCUS` | — | `int ok` | 同步 | `MainFocusRestorer` |
+| +9 | `CODE_INSPECT_DISPLAY` | `int displayId`、`String packageName`、`int width`、`int height` | `int state`、`int clickX`、`int clickY` | 同步 | `DisplayInspector` |
+
+其中 `CODE_INSPECT_DISPLAY` 返回的 `state` 定义为 `INSPECT_UNAVAILABLE=-1` / `INSPECT_OTHER=0` / `INSPECT_HOME=1` / `INSPECT_TARGET=2`。
 
 触摸动作四态显式定义（`PrivilegedProtocol.java:80-83`）：`TOUCH_DOWN=0` / `UP=1` / `MOVE=2` / `CANCEL=3`，数值与 `MotionEvent.ACTION_*` 一致，但**不引用框架常量**，避免两侧耦合。多指动作（`ACTION_POINTER_DOWN/UP`）在单指协议里没有对应表示，`PrivilegedClient.normalizeAction`（`:417-427`）一律收敛成 `TOUCH_MOVE`。
 
@@ -251,8 +258,8 @@ APK 路径取自 `ApplicationInfo.sourceDir`（`:498-504`），**不去解析 `p
     → 失败且非 autoMode            → startActivity(GuideActivity)  :450-452
 
   onChannelReady                                            :468-484
-    → autoMode ? runAutoCast() : { setDisplay / requestApps / startPreviewIfReady }
-    → adoptAgentWatch() → refreshStatus()
+    → autoMode ? runAutoCast() : { requestApps / startPreviewIfReady }
+    → refreshStatus()
 ```
 
 三个要点：
@@ -330,34 +337,29 @@ Surface 生命周期（`previewSurfaceListener`，`:1011-1042`）：`onSurfaceTe
 
 **降级路径的抓帧循环**（`startFallbackPreview`，`:1222-1274`）：4 条预览连接并发抓帧（`ShellChannel.PREVIEW_CHANNELS = 4`），谁先抓到谁上屏，帧在**预览线程**上解码（PNG 解码是纯 CPU 活，放 UI 线程会直接卡住界面），只把 `Bitmap` 递到 UI 线程；`previewFrameBusy` 忙时**直接丢掉这一帧** —— 排队只会让画面越来越旧。**心跳巡检**：直通画面接好后对端若退出，画面会静止在最后一帧（看起来像卡住而不是断线），所以心跳里 `checkPreviewAlive()` 发现句柄不活了就转降级。
 
-### 6.6 看门：把应用钉在仪表屏
+### 6.6 守位：把应用钉在仪表屏
 
 **为什么要它**【实测】：应用**自己**发起的 Activity 启动不带 display。在 B 站里点一张视频卡播放，它自己发 `bilithings://player`，AMS 侧判定缓存的 display 已失效（`LaunchParamsPersister: needRemoveTaskCacheParams display =null`），整条 root task 被挪到默认屏（display 0）—— 投屏当场丢失。**这是应用侧行为，无法预防**：那个 Intent 是应用自己发的，塞不进 `launchDisplayId`，所以只能事后搬回。
 
-**实现完全搬到了 App 侧**（旧架构由代理主循环承担）：
+**屏位不变量由 `CastGuardService` 前台服务持有**，不挂在界面上：界面在不在都不影响巡检（`INTERVAL_MS = 2000`，一次 `dumpsys` 设备端约 0.03 s）。
 
-```
-心跳线程（HandlerThread "dashcast-heartbeat"，间隔 HEARTBEAT_INTERVAL_MS = 2000）
-  → InjectClient.ping()                                    CastActivity.java:220-242
-      ├─ 窗口到期（now > watchDeadline 或超过 WATCH_MAX_TOTAL_MS）
-      │    → 松开，note = "看门已松开"                      InjectClient.java:172-180
-      └─ shell.taskDisplay(pkg) → 不在目标屏 → shell.moveToDisplay(pkg, 目标屏)
-           → 成功：watchMoves++，顺延窗口（不越硬上限），note = "已搬回 N 次"   :181-196
-```
+2026-12 清理删掉了旧的两套实现：`InjectClient` 里基于 `WatchState` + `WATCH_WINDOW_MS/WATCH_EXTEND_MS/WATCH_MAX_TOTAL_MS` 的时间窗口看门（每 2 s 与守位服务重复轮询，且 `persistent` 形参从未被读取），以及 `CastActivity.adoptAgentWatch()`（依赖 `lastWatch()`，而 `InjectClient` 每次 `prepareSession()` 都新建实例，恒为 null）。
 
-| 常量 | 值 | 含义 | 锚点 |
-| --- | --- | --- | --- |
-| `WATCH_WINDOW_MS` | 20000 | 初始窗口，只覆盖「启动之后应用可能自己跳走」的自适应期 | `InjectClient.java:104` |
-| `WATCH_EXTEND_MS` | 8000 | 窗口内又发生一次搬回（说明还在乱跳）就顺延这么多 | `:107` |
-| `WATCH_MAX_TOTAL_MS` | 45000 | 无论怎么顺延都不越过的硬上限 | `:110` |
+| 常量 | 值 | 含义 |
+| --- | --- | --- |
+| `CastGuardService.INTERVAL_MS` | 2000 | 巡检间隔；发现任务不在目标屏就搬回并回查 |
+| `CastGuardService.MOVE_TIMEOUT_MS` | 3000 | 单次归位的回查等待上限 |
+| `CastGuardService.RELEASE_TIMEOUT_MS` | 3000 | 用户收回时把目标搬回主屏的等待上限 |
 
-**看门必须有界，这是设计而不是限制**：看门无法区分「应用自己跑掉」和「用户手动搬走」，无限期看门的后果是用户在桌面上点该应用、从最近任务拉它都会被搬回副屏，表现为「按了回不到前台」【实测踩过】。第二道保证是界面本身：`onPause` 里 `stopWatching()` 立即撤销（`:1380`）—— 用户在主屏点该应用图标、或从最近任务拉它时本界面必然 pause，看门必须在那一刻松手；`onDestroy` 也撤一次（`:1388`），因为界面没了就没人能松开它。
+**「跑掉」有两种相反的成因，只按屏位分不开**：应用自己跳回去（要搬回）与**用户点了桌面图标**（要按用户意图结束投屏）。后者的最终状态与前者一模一样（任务在主屏前台），判据只能取 AMS 启动记录里的发起 uid / `launchedFromPackage` / 只有点图标才有的 `bnds`（见 `ActivityStartLog`、`CastGuardService.userCalledItBack()`），且这条判断**必须排在归位之前**。
+
+**有界性靠"明确的收回入口"，不靠时间窗口**：旧实现用 20 s / 最多 45 s 的窗口保证用户随时能夺回控制权，代价是投屏会自己过期。现在给了两个入口 —— 常驻通知上的「收回投屏」（`ACTION_RELEASE`）与在桌面上点该应用图标；服务另有两种自动收工：目标任务消失、目标应用被卸载/不可见。
 
 两条看门原语（`ShellChannel` 独占）：
 
 | 能力 | 命令 | 锚点 |
 | --- | --- | --- |
-| 任务归属 | `dumpsys activity activities \| grep -E 'Display #\|Task\{'`（设备端先过滤：全量约 12000 行 → ~50 行，实测设备端 0.03 s） | `ShellChannel.java:605-623,641-642` |
+| 任务归属 | `dumpsys activity activities \| grep -E 'Display #\|Task\{'`（设备端先过滤：全量约 12000 行 → ~50 行，实测设备端 0.03 s；`isLiveTask()` 过滤掉 `sz=0` 的空壳任务，避免对着死任务空转；`isTopTaskOnDisplay()` 判断目标是否被压在同屏栈底） | `ShellChannel.java` |
 | 搬到目标屏 | `am display move-stack <rootTaskId> <display>`，**搬完回查屏位才算成功** | `:656-666` |
 
 回查那一步不能省：`am display move-stack` 失败时也会正常回话（甚至只回一句 "Nothing to do"），所以「命令有输出」根本不能当成功判据 —— 早期实现就是拿它当判据（`out != null`），`runQuickCast` 又无条件置 `quickCastOk = true`，于是搬屏没生效时上层会一路当成投屏成功【实测】。**「不知道」不能算达成。**
@@ -377,10 +379,10 @@ Surface 生命周期（`previewSurfaceListener`，`:1011-1042`）：`onSurfaceTe
 
 **一键脚本**（`runQuickCast`，`:620-711`）的顺序是刻意的：
 
-1. `injector.watch(pkg, display, persistentWatch)` **先开看门再启动** —— `am start-activity --display N` 会让整条 root task 先跳到主屏，得先有人在后面拉回来；顺序反了就会出现「补点那一刻应用还在主屏」【实测：代理日志里"注入"早于"看门：搬回 display 2"】。
-2. 后台线程查屏位 `injector.taskDisplay(pkg)`：`>= 0`（已有任务）→ `moveToDisplay` 搬过去，**不再 `am start`** —— `am start-activity --display N` 在目标屏上没有该包任务时会**新建**一条 root task，同一个应用会在两块屏上各跑一份、各有各的页面和动画【实测：网易云在 display 0 和 2 上同时活着】；搬屏返回 `moved[1] == 0` 时明确报失败（`cast_move_failed`），**绝不在这里报成功**。`< 0`（没有任务）→ `injector.launch(...)`。
-3. `settleThenTap`（`:787-846`）：先轮询等目标包的 root task 真回到仪表屏（`TASK_POLL_INTERVAL_MS = 250`，上限 `TASK_SETTLE_TIMEOUT_MS = 8000`），再等窗口重排完才补点 —— 两档静默期：没搬动 `SETTLE_STEADY_MS = 250`，刚跨屏搬回来 `SETTLE_AFTER_MOVE_MS = 1500`（跨屏触发整窗重排，重排没完点击不会命中，实测 400 ms 时点击不命中）。
-4. `tapUntilTargetPage`（`:730-768`）：闭环补点，见下。
+1. 屏位不变量由 `CastGuardService` 持有（投屏成功时 `CastGuardService.start(...)`），不等界面 `onPause` 就松开 —— 旧实现的 `injector.watch(pkg, display, persistentWatch)` 已在 2026-12 清理时删除，`persistent` 形参本来就从未被读取。
+2. 后台线程查屏位 `injector.taskDisplay(pkg)`：`>= 0`（已有存活任务）且已在目标屏但不在栈顶（`!isTopTaskOnDisplay`）→ 走 `injector.launch(...)` 提到前台；在别屏 → `moveToDisplay` 搬过去，**不再 `am start`**（避免两块屏各跑一份），搬屏失败明确报 `cast_move_failed`；`< 0`（无存活任务）→ `injector.launch(...)`。
+3. `settleThenTap`：先轮询等目标包的 root task 真回到仪表屏，再等窗口重排完才补点。
+4. `tapUntilTargetPage`：闭环识别与补点。**优先走特权进程的 `DisplayInspector`（`CODE_INSPECT_DISPLAY`）**：通过 `UiAutomation` 实时读取副屏窗口控件树，识别网易云车载版 `vinyl-track-homepage` / `vinyl-track-vinyl` 并按控件真实坐标点击；特权通道未就绪时退回到下述 `DashboardEye` 抓帧判页 + `quick_taps.xml` 兜底坐标。
 
 **闭环补点：正面识别目标页。** 补点是盲的坐标点击，既不知道仪表屏上现在是不是目标应用，也不知道点完有没有反应。旧判据只回答「是不是首页」，调用方把「不是首页」当成「到了目标页」，而「不是首页」至少混了四种画面（目标页、启动白屏、加载黑屏、车机自己的地图），于是重启后冷启动时**一次都不点就报「已投屏并展开」**【实测踩过】。现在的判据是**两维三分类**（`DashboardEye.classify`，`:105-126`，标定为 1920×720 实拍帧）：
 
@@ -422,6 +424,8 @@ InjectClient.listApps                                      InjectClient.java:404
 ```
 
 `dumpsys package` 不含 label 文本，解析 `resources.arsc` 又要 aapt，所以 label 只能在 App 侧补 —— 这也正是 `<queries>` 必须声明的原因。
+
+应用列表默认隐藏系统应用（`AppRepo.Entry.isSystem`，可切换显示），并按**收藏优先 + 当前系统语言字母索引**排序（`AlphabeticIndex` + `Collator`）：支持俄语西里尔字母（`А–Я`）、中文拼音与英文 `A–Z`。应用本身支持中俄英三语自动检测（`res/values/` 英语默认，未知语言自动回落英语；`res/values-zh/` 简体中文；`res/values-ru/` 俄语）。
 
 ---
 
@@ -494,7 +498,12 @@ InjectClient.listApps                                      InjectClient.java:404
 
 `PrivilegedClient.tap(x, y)`（`:403-408`）一次完整点按 = DOWN + UP 两次 oneway，共用同一个 `downTime`、`eventTime` 相差 `TAP_HOLD_MS = 40`。**两个时间戳必须不同**：完全相同的手势在 InputDispatcher 侧会被看作长度为 0 的异常事件，部分应用会判成长按而漏掉点击（`:396-402`）。
 
-### 7.5 生命周期：跟着界面可见性走，且不留孤儿
+### 7.5 控件树巡检与主屏焦点归还
+
+- **控件树巡检**（`DisplayInspector.java`）：在 uid 2000 特权进程内按需连接 `UiAutomation`（带 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`），遍历目标屏窗口控件树，为「一键网易云」提供精准的页面状态与点击坐标。
+- **主屏焦点归还**（`MainFocusRestorer.java`）：在副屏投屏或触摸注入后，若系统焦点停留在副屏，将焦点归还给 `display 0` 最顶层可见任务，避免副屏截获方向盘音量滚轮与中控实体按键。
+
+### 7.6 生命周期：跟着界面可见性走，且不留孤儿
 
 ```
 onResume   → heartbeat 起来 + startPreviewIfReady → PrivilegedClient.start(displayId)
@@ -505,7 +514,7 @@ onDestroy  → 同上，外加收掉心跳线程与 touchExecutor
 
 **进程被强杀（`am force-stop` / LMK）走不到 `onPause`**，所以还有第三道保证：App 把 token 交给对端 `linkToDeath`（§5.1 的 `CODE_ATTACH_CLIENT`），**App 一死对端自己退出**，退出走 `System.exit` → shutdown hook → `destroyDisplay`。`shutdownSoon()`（`:265-274`）之所以要 `Handler(Looper.getMainLooper()).post`：Binder 线程里不能直接 `System.exit`。`watchClientDeath`（`:241-256`）处理了一个容易漏的细节：`linkToDeath` 抛 `RemoteException` 的含义就是「对端已经死了」（而不是「挂载失败」），这时应当直接收工退出。
 
-### 7.6 「画面已上屏」的判据住在 App 侧
+### 7.7 「画面已上屏」的判据住在 App 侧
 
 特权进程只回答「接上了」（`SET_SURFACE -> true`），**「在出帧」由 App 侧的 `onSurfaceTextureUpdated` 判定**（§6.5）。这条分工是有意的：出帧是 SurfaceFlinger 的行为，只有消费者这一侧能看到。实测 `SET_SURFACE -> true` 之后回调随即触发【实测】。
 
@@ -550,7 +559,7 @@ onDestroy  → 同上，外加收掉心跳线程与 touchExecutor
 
 三条配套事实：**公钥编码必须是 524 字节的 `ANDROID_PUBKEY_STRUCT`**（全小端：`nwords`、`n0inv`、模数 `n`、`rr`，**不带指数** —— adb 约定指数恒为 65537，`:262-295`），人可读形式是 `<base64> dashcast@byd`（`:297-300`），adbd 的 `adb_keys` 里按这个注释名认；**自检 `consistent(priv, pub)`**（`:138-153`）用**真实的签名路径**签一个假 token 再用公钥还原比对 —— 私钥与公钥一旦不配对，我们发出去的公钥会被 adbd 存下，但每次签名都验不过，现象是「每一条连接都重新弹授权框、却又总能连上」，表面上功能正常，实际上一直在借系统自动放行，极度难查；**`tryLoad` 失败即删档重建**（`:109-116`），代价是车机重新弹一次授权框。
 
-> **【静态·现状】** `AdbKeyStore.write`（`:242-266`）已改为**临时文件（`.tmp`）+ `flush()` + `getFD().sync()` + `renameTo` 原子替换**，修复了直接覆写导致的掉电全 0 问题；剩余边界是写入后未做回读校验（`loadOrCreate` 未在 `write` 后再调 `tryLoad`），以及 `consistent()` 自检失败时的删档重建兜底（§12.2）。
+> **【静态·现状】** `AdbKeyStore.write`（`:242-278`）为**临时文件（`.tmp`）+ `flush()` + `getFD().sync()` + `renameTo` 原子替换 + 写后 `tryLoad()` 回读校验**：先同步落盘再原子替换，替换后再回读解析一次，解析不出来就抛 `IOException`（`loadOrCreate` 声明 `throws IOException`，异常会原样往上抛），因此"长度正确、内容全 0"的文件不会被当成有效身份继续用。剩余边界只有两条：回读失败时磁盘上会留一份损坏文件（下次 `loadOrCreate` 的 `tryLoad` 仍失败 → 删档重建，`:109-116`）；以及 Java `File` 没有父目录 `fsync`，极端掉电下重命名的目录项仍交给文件系统元数据耐久性（§12.2）。
 
 ### 8.3 授权持久化：三条必须写清楚的事实
 
@@ -691,7 +700,7 @@ onDestroy  → 同上，外加收掉心跳线程与 touchExecutor
 | `NICE_NAME` | 已经是 `APP_PACKAGE + "-priv"`，改包名即可 | 清理用 `pkill -f`（按整条命令行正则匹配），若两个包都叫 `dashcast-priv`，各自的 `start()`/`stop()` 会把对方的进程一起杀掉，表现为「预览随机消失」 |
 | `ACTION_READY` 回传 | 已经是 `setPackage(APP_PACKAGE)` | 只有本包收得到句柄 |
 | 签名 | 与母工程同一把 | 覆盖安装/升级的前提；与特权通道无关 |
-| `keepWatchAfterTarget()` | 子类覆盖（`CastActivity.java:567-569`） | **注意：当前它没有实际效果** —— 见 §12.2 |
+| `keepWatchAfterTarget()` | 子类覆盖（`CastActivity.java:688-690`） | 决定投屏落地后是否启动 `CastGuardService` 守位；不再影响任何客户端时间窗口 |
 
 ### 10.6 不要做的事
 
@@ -736,16 +745,15 @@ onDestroy  → 同上，外加收掉心跳线程与 touchExecutor
 
 | # | 事项 | 事实与影响 |
 | --- | --- | --- |
-| 1 | **`AdbKeyStore.write` 缺少写后回读校验** | `:242-266` 已实现 `.tmp` 临时文件 + `flush()` + `getFD().sync()` + `renameTo` 原子替换，但 `loadOrCreate()` 写入后未再回读校验（`tryLoad`）；若极端异常导致落盘损坏，仍依赖下次启动时 `tryLoad()` / `consistent()` 自检 → **删档重建**（`:109-116`） |
+| 1 | **`AdbKeyStore.write` 缺少父目录 `fsync`** | `:242-278` 已实现 `.tmp` 临时文件 + `flush()` + `getFD().sync()` + `renameTo` 原子替换，且替换后**回读 `tryLoad(file)` 校验**，失败即抛 `IOException`。剩余边界只有两条：回读失败时磁盘上会留一份损坏文件（下次 `loadOrCreate()` 的 `tryLoad()` / `consistent()` 仍失败 → **删档重建**，`:109-116`）；Java `File` 不暴露父目录 `fsync`，极端掉电下重命名的目录项仍取决于文件系统元数据耐久性 |
 | 2 | **授权 7 天窗口没有任何补偿** | 当前源码里没有 `makeAuthorizationPermanent`、没有 `adb_allowed_connection_time` 的任何写入（历史版本有）。依赖系统默认 604800000 ms：7 天内至少成功连接一次，否则密钥会被 `filterOutOldKeys()` 删掉、重新弹框 |
-| 3 | **特权进程不做调用方 uid 裁决** | `Channel.onTransact` 只有 `enforceInterface`，7 个 case 全无 `getCallingUid()` 检查；约束只来自 `setPackage` 定向广播。**复用到多客户端场景必须先补裁决**（§4.2） |
-| 4 | **`keepWatchAfterTarget()` 当前是空操作** | `InjectClient.watch(pkg, display, persistent)` 的 `persistent` 形参**在方法体里没有被使用**（`:211-225`）；看门时长完全由三个 `WATCH_*` 常量决定。所以派生包覆盖它**不会改变行为**；要真的「送到即撤」得改 `watch()` 或调用点 |
-| 5 | **`adoptAgentWatch()` 在当前实现下不会生效** | 它依赖 `injector.lastWatch()`（`CastActivity.java:852-862`），而 `InjectClient` 是每次 `prepareSession()` **新建的实例**（`:406`），新实例的 `lastWatch` 为 null；首开自动留下的看门本来也会随 Activity `onDestroy` 的 `stopWatching()` 撤销，没有实际残留状态需要「认领」—— 这段是旧代理架构的遗留逻辑 |
-| 6 | **`InjectClient.currentDisplay` 是死字段** | `setDisplay()` 只写不读（`:201-204`），`touch`/`tap`/`captureFrame` 都走 `inputDisplay()`；它的注释仍写着「touch 这条老接口没有 display 参数，所以记住它」—— 那是旧实现的形状 |
+| 3 | **特权进程不做调用方 uid 裁决** | `Channel.onTransact` 只有 `enforceInterface`，9 个 case 全无 `getCallingUid()` 检查；约束只来自 `setPackage` 定向广播。**复用到多客户端场景必须先补裁决**（§4.2） |
+| 4 | ~~`keepWatchAfterTarget()` 是空操作~~ **已删除** | 旧的 `InjectClient.watch(pkg, display, persistent)` 里 `persistent` 形参从未被读取；`WatchState` / `ping()` / `unwatch()` / `WATCH_*` 一整套客户端看门在 2026-12 清理时整体删除，屏位不变量只由 `CastGuardService` 持有 |
+| 5 | ~~`adoptAgentWatch()` 不生效~~ **已删除** | 它依赖 `injector.lastWatch()`，而 `InjectClient` 每次 `prepareSession()` 都新建实例，`lastWatch` 恒为 null；属旧代理架构的遗留逻辑，已随 `lastWatch()` 一并删除 |
+| 6 | ~~`InjectClient.currentDisplay` 是死字段~~ **已删除** | `setDisplay()` 只写不读，触摸/抓帧一律走 `inputDisplay()`（现直接返回 `projectionDisplay`，不再按包查 `dumpsys input`），字段与方法已删除 |
 | 7 | **PNG 体积口径不一致** | 代码注释写「1920x720 的 PNG 约 765 KB」（`ShellChannel.java:51,69`），而实测的两个值是 **170514 B**（`openStream[exec:]: 远端关闭，已收 170514 字节`）与 **485299 B**（2026-09-20 复核，display 2）。PNG 体积随内容变化，**两个实测值都可用；765 KB 这个数找不到出处**，引用体积请引用实测值 |
 | 8 | **`taskDisplay` 解析器是脆的** | 正则 `Task\{[0-9a-f]+ #(\d+) [^}]*A=\d+:(\S+?)[\s}]`（`ShellChannel.java:79-80`）会匹配到 `dumpsys activity activities` 末尾的 `mLastFocusedRootTask=` / `(fullscreen) Task{...}` 摘要行，那些行落在某个 `Display #N` 标题之后会被误归到该 display。现在因为取**第一个**匹配所以不受影响，但解析器本身不健壮（要收紧就只认带缩进的列表行 `  * Task{`） |
-| 9 | **`GuideActivity` 里一句错文案** | `:140-141` 的 `setStatus("已授权，但代理未起来", …)` 与 `strings.xml:24-25` 的「ADB 通道」口径不一致（`provision` 成功时通道已交给 `ShellChannel`，不存在「代理」，也几乎不会走到这一分支） |
-| 10 | **`tools/dashcast.ps1` 顶部注释的拓扑过期** | 见 §11 |
+| 9 | **`tools/dashcast.ps1` 顶部注释的拓扑过期** | 见 §11 |
 | 11 | **`panel_apps.xml` 的顺序注释与 `activity_cast.xml` 不一致** | `panel_apps.xml:5-6` 写「预览 → 触控板 → 本面板 → 操作条」，`activity_cast.xml:13-18` 写「预览 → 预览降级 → 触控板 → 应用面板」；**真实的嵌套顺序以 `activity_cast.xml` 为准** |
 | 12 | **若干注释与日志仍用「代理」字样** | 例：`AppRepo.java:6`（说清单「经 Binder 下发」，现在是 shell 通道）、`InjectClient.java:415`（日志 `代理下发可投屏应用 …（shell 通道）`）、`CastActivity.java:199,417-419`、字段名 `agentBringUpStarted/agentBringUpRunning`、`strings.xml` 的 `agent_offline/agent_starting`（文案已是「ADB 通道」）。读代码按语义读，不要按名字读 |
 | 13 | **看门只在界面可见期间有效** | `onPause` 立即松开，这是设计而不是缺陷（否则用户拿不回控制权）。代价是界面不可见期间不再看门 |

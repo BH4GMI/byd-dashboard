@@ -44,12 +44,9 @@
     <string name="auto_on_device">Автостарт включён (для всего авто, без проверки аккаунта)</string>
     <string name="auto_off">Автостарт выключен</string>
     <string name="auto_need_account">Не удалось определить аккаунт; переключатель недоступен</string>
-    <string name="auto_bind_failed">Ошибка привязки: сервис аккаунта не вернул ID</string>
     <string name="auto_running">Автостарт: запуск </string>
-    <string name="auto_failed">Ошибка автостарта: </string>
     <string name="auto_agent_offline">Ошибка автостарта: ADB отключён</string>
     <string name="releasing">Возврат на главный экран…</string>
-    <string name="released">Возвращено на главный экран: </string>
     <string name="guard_active_prefix">Удержание: </string>
     <string name="guard_channel">Удержание трансляции</string>
     <string name="guard_title">На приборке: %1$s</string>
@@ -98,7 +95,6 @@
 
     <string name="adb_keygen_failed">Ошибка создания ключа: %1$s</string>
     <string name="adb_shell_ready">Shell получен (uid 2000)</string>
-    <string name="adb_auth_done">ADB авторизован, отпечаток %1$s</string>
     <string name="adb_state_unknown">Неизвестная ошибка</string>
     <string name="adb_state_need_auth">ГУ ещё не авторизовало приложение: нажмите «Разрешить» в диалоге отладки USB</string>
     <string name="adb_state_unreachable">Нет связи с 127.0.0.1:5555 — беспроводной ADB выключен; включите его в разделе для разработчиков</string>

@@ -11,7 +11,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.SystemClock;
 import android.view.Display;
 
 /**
@@ -114,7 +113,6 @@ public final class CastGuardService extends Service {
 
     private static volatile String sActivePackage;
     private static volatile String sActiveLabel;
-    private static volatile int sActiveDisplay = -1;
 
     public static String activePackage() {
         return sActivePackage;
@@ -122,10 +120,6 @@ public final class CastGuardService extends Service {
 
     public static String activeLabel() {
         return sActiveLabel;
-    }
-
-    public static int activeDisplay() {
-        return sActiveDisplay;
     }
 
     private final Object stateLock = new Object();
@@ -277,7 +271,6 @@ public final class CastGuardService extends Service {
                 guardDisplay = -1;
                 sActivePackage = null;
                 sActiveLabel = null;
-                sActiveDisplay = -1;
             }
             ensureThread();
             handler.removeCallbacks(patrol);
@@ -307,7 +300,6 @@ public final class CastGuardService extends Service {
             targetLabel = label;
             sActivePackage = pkg;
             sActiveLabel = label == null ? pkg : label;
-            sActiveDisplay = display;
         }
         // 用户意图判据的基准点：只看这之后的启动记录。
         establishedAtMs = System.currentTimeMillis();
@@ -366,7 +358,6 @@ public final class CastGuardService extends Service {
             guardDisplay = -1;
             sActivePackage = null;
             sActiveLabel = null;
-            sActiveDisplay = -1;
         }
         Handler h = handler;
         if (h != null) {
@@ -390,7 +381,6 @@ public final class CastGuardService extends Service {
         synchronized (stateLock) {
             sActivePackage = null;
             sActiveLabel = null;
-            sActiveDisplay = -1;
         }
         if (handler != null) {
             handler.removeCallbacks(patrol);

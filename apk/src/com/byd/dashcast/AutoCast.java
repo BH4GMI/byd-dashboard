@@ -25,7 +25,6 @@ public final class AutoCast {
     private static final String KEY_ENABLED = "auto_enabled";
     private static final String KEY_DEVICE_SCOPE = "auto_device_scope";
     private static final String KEY_USER_ID = "auto_user_id";
-    private static final String KEY_USER_LABEL = "auto_user_label";
     private static final String KEY_BOOT = "auto_last_boot";
     private static final String KEY_CUSTOM_PKG = "quick_custom_package";
     private static final String KEY_CUSTOM_ACT = "quick_custom_activity";
@@ -101,10 +100,6 @@ public final class AutoCast {
         return prefs.getString(KEY_USER_ID, "");
     }
 
-    public String userLabel() {
-        return prefs.getString(KEY_USER_LABEL, "");
-    }
-
     /**
      * 打开开关：把"当前这个用户"记下来，之后只有这个人首次开机会触发。
      *
@@ -123,7 +118,6 @@ public final class AutoCast {
             Log.w(TAG, "首开自动绑定失败：读不到任何可用的身份字段", null);
             return false;
         }
-        String label = account.display();
         Log.i(TAG, "首开自动绑定：键来源=" + account.identitySource()
                 + " 键长度=" + id.length()
                 + " 昵称长度=" + account.nickName().length() + " 车主=" + account.carOwner());
@@ -131,7 +125,6 @@ public final class AutoCast {
                 .putBoolean(KEY_ENABLED, true)
                 .putBoolean(KEY_DEVICE_SCOPE, false)
                 .putString(KEY_USER_ID, id)
-                .putString(KEY_USER_LABEL, label == null ? "" : label)
                 // 重新绑定 = 重新武装：清掉"本次开机已执行"。
                 // 不清的话，用户在本次开机内没有任何办法再试一次首开自动，只能重启车机。
                 .remove(KEY_BOOT)
@@ -145,7 +138,6 @@ public final class AutoCast {
                 .putBoolean(KEY_ENABLED, true)
                 .putBoolean(KEY_DEVICE_SCOPE, true)
                 .remove(KEY_USER_ID)
-                .remove(KEY_USER_LABEL)
                 .remove(KEY_BOOT)
                 .apply();
         Log.i(TAG, "首开自动绑定：本车通用模式（不校验账号）");
