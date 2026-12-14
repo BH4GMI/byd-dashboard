@@ -550,7 +550,7 @@ onDestroy  → 同上，外加收掉心跳线程与 touchExecutor
 
 三条配套事实：**公钥编码必须是 524 字节的 `ANDROID_PUBKEY_STRUCT`**（全小端：`nwords`、`n0inv`、模数 `n`、`rr`，**不带指数** —— adb 约定指数恒为 65537，`:262-295`），人可读形式是 `<base64> dashcast@byd`（`:297-300`），adbd 的 `adb_keys` 里按这个注释名认；**自检 `consistent(priv, pub)`**（`:138-153`）用**真实的签名路径**签一个假 token 再用公钥还原比对 —— 私钥与公钥一旦不配对，我们发出去的公钥会被 adbd 存下，但每次签名都验不过，现象是「每一条连接都重新弹授权框、却又总能连上」，表面上功能正常，实际上一直在借系统自动放行，极度难查；**`tryLoad` 失败即删档重建**（`:109-116`），代价是车机重新弹一次授权框。
 
-> **【静态·必须知道的现状】** `AdbKeyStore.write`（`:242-257`）是**直接覆写**（`new FileOutputStream(file)` → `write` → `flush` → `close`），**没有临时文件、没有 `getFD().sync()`、没有回读校验**。开发主线记录过一个根因：车机掉电后，非 fsync 的覆盖写会以「长度正确、内容全 0」的形态回来，旧实现于是静默重新生成密钥、车机重新弹框。**当前源码里没有针对这一类的结构性防护**，只有 `consistent()` 自检 + 删档重建这条后路（§12.2）。
+> **【静态·现状】** `AdbKeyStore.write`（`:242-266`）已改为**临时文件（`.tmp`）+ `flush()` + `getFD().sync()` + `renameTo` 原子替换**，修复了直接覆写导致的掉电全 0 问题；剩余边界是写入后未做回读校验（`loadOrCreate` 未在 `write` 后再调 `tryLoad`），以及 `consistent()` 自检失败时的删档重建兜底（§12.2）。
 
 ### 8.3 授权持久化：三条必须写清楚的事实
 
@@ -736,7 +736,7 @@ onDestroy  → 同上，外加收掉心跳线程与 touchExecutor
 
 | # | 事项 | 事实与影响 |
 | --- | --- | --- |
-| 1 | **`AdbKeyStore.write` 不是持久化写入** | `:242-257` 直接 `new FileOutputStream(file)` 覆写：先截断再写、**没有 `fsync`、没有回读校验、没有临时文件 + rename**。开发主线记录过这一类的根因（掉电后「长度正确、内容全 0」），当前后路只有 `consistent()` 自检 → `tryLoad` 返回 null → **删档重建**（`:109-116`），用户看到的是「又要授权一次」 |
+| 1 | **`AdbKeyStore.write` 缺少写后回读校验** | `:242-266` 已实现 `.tmp` 临时文件 + `flush()` + `getFD().sync()` + `renameTo` 原子替换，但 `loadOrCreate()` 写入后未再回读校验（`tryLoad`）；若极端异常导致落盘损坏，仍依赖下次启动时 `tryLoad()` / `consistent()` 自检 → **删档重建**（`:109-116`） |
 | 2 | **授权 7 天窗口没有任何补偿** | 当前源码里没有 `makeAuthorizationPermanent`、没有 `adb_allowed_connection_time` 的任何写入（历史版本有）。依赖系统默认 604800000 ms：7 天内至少成功连接一次，否则密钥会被 `filterOutOldKeys()` 删掉、重新弹框 |
 | 3 | **特权进程不做调用方 uid 裁决** | `Channel.onTransact` 只有 `enforceInterface`，7 个 case 全无 `getCallingUid()` 检查；约束只来自 `setPackage` 定向广播。**复用到多客户端场景必须先补裁决**（§4.2） |
 | 4 | **`keepWatchAfterTarget()` 当前是空操作** | `InjectClient.watch(pkg, display, persistent)` 的 `persistent` 形参**在方法体里没有被使用**（`:211-225`）；看门时长完全由三个 `WATCH_*` 常量决定。所以派生包覆盖它**不会改变行为**；要真的「送到即撤」得改 `watch()` 或调用点 |
